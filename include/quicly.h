@@ -155,9 +155,19 @@ QUICLY_CALLBACK_TYPE(quicly_error_t, stream_open, quicly_stream_t *stream);
  *
  */
 QUICLY_CALLBACK_TYPE(void, receive_datagram_frame, quicly_conn_t *conn, ptls_iovec_t payload);
+typedef struct st_quicly_ack_receive_timestamp_t {
+    uint64_t packet_number;
+    /* receive timestamp in microseconds relative to peer's arbitrary basis */
+    uint64_t timestamp;
+    /* local send time in milliseconds on ctx->now (INFINITY if already retired from sentmap) */
+    double sent_at;
+    /* wire size of the sent QUIC packet in bytes (0 if already retired from sentmap) */
+    uint16_t packet_bytes;
+} quicly_ack_receive_timestamp_t;
+
 /* called when an ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame is received */
 QUICLY_CALLBACK_TYPE(void, ack_receive_timestamps, quicly_conn_t *conn, uint64_t path_id,
-                     const quicly_receive_timestamp_t *timestamps, size_t num_timestamps);
+                     const quicly_ack_receive_timestamp_t *timestamps, size_t num_timestamps);
 /**
  * Called when the connection is closed (i.e., when entering the closing or draining state). Otherwise the callback is not called;
  * e.g., when `quicly_free` is called directly while the connection is in the connected state. Call `quicly_get_close_reason` to
@@ -1248,6 +1258,8 @@ typedef struct st_quicly_decoded_packet_t {
         uint64_t pn;
         uint64_t key_phase;
     } decrypted;
+    /* optional delay in milliseconds between packet arrival and quicly_receive / quicly_accept (0 if unset) */
+    double receive_delay;
     /**
      * ECN bits
      */

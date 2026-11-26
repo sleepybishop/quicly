@@ -6397,14 +6397,14 @@ static struct {
     size_t num_calls;
     uint64_t last_path_id;
     size_t count;
-    quicly_receive_timestamp_t entries[QUICLY_MAX_RECEIVE_TIMESTAMPS];
+    quicly_ack_receive_timestamp_t entries[QUICLY_MAX_RECEIVE_TIMESTAMPS];
     size_t per_path_calls[2];
     size_t per_path_count[2];
-    quicly_receive_timestamp_t per_path_entries[2][QUICLY_MAX_RECEIVE_TIMESTAMPS];
+    quicly_ack_receive_timestamp_t per_path_entries[2][QUICLY_MAX_RECEIVE_TIMESTAMPS];
 } recorded_ack_ts;
 
 static void on_ack_receive_timestamps_cb(quicly_ack_receive_timestamps_t *self, quicly_conn_t *conn, uint64_t path_id,
-                                         const quicly_receive_timestamp_t *timestamps, size_t num_timestamps)
+                                         const quicly_ack_receive_timestamp_t *timestamps, size_t num_timestamps)
 {
     (void)self;
     (void)conn;
@@ -6509,15 +6509,23 @@ static void test_ack_receive_timestamps_e2e(void)
     uint8_t b0[1500], b1[1500], b2[1500];
     size_t cnt;
 
+    double tx_t0, tx_t1, tx_t2;
+    quic_now_submillisec = 0.025;
+    tx_t0 = quic_now + quic_now_submillisec;
     ok(quicly_streambuf_egress_write(stream, "0", 1) == 0);
     cnt = 1;
     ok(quicly_send(client, &dest, &src, &p0, &cnt, b0, sizeof(b0)) == 0 && cnt == 1);
-    ok(quicly_streambuf_egress_write(stream, "1", 1) == 0);
+    quic_now_submillisec = 0.150;
+    tx_t1 = quic_now + quic_now_submillisec;
+    ok(quicly_streambuf_egress_write(stream, "11", 2) == 0);
     cnt = 1;
     ok(quicly_send(client, &dest, &src, &p1, &cnt, b1, sizeof(b1)) == 0 && cnt == 1);
-    ok(quicly_streambuf_egress_write(stream, "2", 1) == 0);
+    quic_now_submillisec = 0.425;
+    tx_t2 = quic_now + quic_now_submillisec;
+    ok(quicly_streambuf_egress_write(stream, "222", 3) == 0);
     cnt = 1;
     ok(quicly_send(client, &dest, &src, &p2, &cnt, b2, sizeof(b2)) == 0 && cnt == 1);
+    quic_now_submillisec = 0;
 
     memset(&recorded_ack_ts, 0, sizeof(recorded_ack_ts));
     server->path_spaces[0]->recovery->receive_timestamps.count = 0;
@@ -6526,6 +6534,7 @@ static void test_ack_receive_timestamps_e2e(void)
     quic_now += 10;
     quic_now_submillisec = 0.100;
     ok(decode_packets(decoded, &p0, 1) == 1);
+    ok(decoded[0].receive_delay == 0);
     decoded[0].ecn = 2; /* ECT(0) */
     uint64_t pn0;
     ok(quicly_receive(server, NULL, &fake_address.sa, decoded) == 0);
@@ -6554,18 +6563,55 @@ static void test_ack_receive_timestamps_e2e(void)
     ok(recorded_ack_ts.num_calls >= 1);
     ok(recorded_ack_ts.last_path_id == 0);
     ok(recorded_ack_ts.count == 3);
-    /* newest first: pn0+1 (+400us), pn0+2 (+240us), pn0 (+0us), quantized to 4us (exponent=2) */
+    /* newest first: pn0+1 (+400us), pn0+2 (+240us), pn0 (+0us), quantized to 4us (exponent=2), with sent_at & packet_bytes */
     ok(recorded_ack_ts.entries[0].packet_number == pn0 + 1);
     ok(recorded_ack_ts.entries[1].packet_number == pn0 + 2);
     ok(recorded_ack_ts.entries[2].packet_number == pn0);
     ok(recorded_ack_ts.entries[0].timestamp - recorded_ack_ts.entries[1].timestamp == 160);
     ok(recorded_ack_ts.entries[1].timestamp - recorded_ack_ts.entries[2].timestamp == 240);
+    ok(recorded_ack_ts.entries[0].sent_at == tx_t1 && recorded_ack_ts.entries[0].packet_bytes == p1.iov_len);
+    ok(recorded_ack_ts.entries[1].sent_at == tx_t2 && recorded_ack_ts.entries[1].packet_bytes == p2.iov_len);
+    ok(recorded_ack_ts.entries[2].sent_at == tx_t0 && recorded_ack_ts.entries[2].packet_bytes == p0.iov_len);
 
-    /* send two more packets (pn_a dropped, pn_b delivered and acked) to test sent-PN validation */
+    /* batch delivery in a single tick using decoded.receive_delay (SO_TIMESTAMPNS style) preserves inter-packet spacing */
+    {
+        ok(quicly_streambuf_egress_write(stream, "x", 1) == 0);
+        cnt = 1;
+        ok(quicly_send(client, &dest, &src, &p0, &cnt, b0, sizeof(b0)) == 0 && cnt == 1);
+        ok(quicly_streambuf_egress_write(stream, "y", 1) == 0);
+        cnt = 1;
+        ok(quicly_send(client, &dest, &src, &p1, &cnt, b1, sizeof(b1)) == 0 && cnt == 1);
+        ok(quicly_streambuf_egress_write(stream, "z", 1) == 0);
+        cnt = 1;
+        ok(quicly_send(client, &dest, &src, &p2, &cnt, b2, sizeof(b2)) == 0 && cnt == 1);
+
+        quic_now += 10;
+        quic_now_submillisec = 0;
+        uint64_t bytes_rcvd_before = server->super.stats.num_bytes.received;
+        struct iovec *batch_pkts[3] = {&p0, &p1, &p2};
+        double batch_delays[3] = {0.440, 0.200, 0.040}; /* +240us, +160us spacing within same poll tick */
+        for (size_t i = 0; i < 3; ++i) {
+            ok(decode_packets(decoded, batch_pkts[i], 1) == 1);
+            decoded[0].receive_delay = batch_delays[i];
+            decoded[0].ecn = 2;
+            ok(quicly_receive(server, NULL, &fake_address.sa, decoded) == 0);
+        }
+        ok(server->super.stats.num_bytes.received == bytes_rcvd_before + p0.iov_len + p1.iov_len + p2.iov_len);
+        quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+        recorded_ack_ts.num_calls = 0;
+        ok(transmit(server, client) > 0);
+        ok(recorded_ack_ts.num_calls >= 1 && recorded_ack_ts.count == 3);
+        ok(recorded_ack_ts.entries[0].timestamp - recorded_ack_ts.entries[1].timestamp == 160);
+        ok(recorded_ack_ts.entries[1].timestamp - recorded_ack_ts.entries[2].timestamp == 240);
+    }
+
+    /* send two more packets (pn_a dropped, pn_b delivered and acked) to test sent-PN validation and sentmap metadata */
+    double tx_unacked = quic_now;
     ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
     uint64_t pn_unacked = client->path_spaces[0]->recovery->packet_number;
     cnt = 1;
     ok(quicly_send(client, &dest, &src, &p0, &cnt, b0, sizeof(b0)) == 0 && cnt == 1);
+    size_t unacked_len = p0.iov_len;
     ok(quicly_streambuf_egress_write(stream, "b", 1) == 0);
     uint64_t pn_acked = client->path_spaces[0]->recovery->packet_number;
     cnt = 1;
@@ -6575,7 +6621,7 @@ static void test_ack_receive_timestamps_e2e(void)
     quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
     ok(transmit(server, client) > 0);
 
-    /* reporting a timestamp for previously-acked pn0 while only acknowledging pn_acked in the current frame is valid */
+    /* reporting a timestamp for previously-acked pn0 (evicted from sentmap) yields sent_at == INFINITY and packet_bytes == 0 */
     {
         uint8_t fbuf[64], *p = fbuf;
         uint64_t offending = 0;
@@ -6592,9 +6638,11 @@ static void test_ack_receive_timestamps_e2e(void)
         ok(inject_payload(client, QUICLY_EPOCH_1RTT, fbuf, p - fbuf, &offending) == 0);
         ok(recorded_ack_ts.num_calls == 1 && recorded_ack_ts.last_path_id == 0 && recorded_ack_ts.count == 1);
         ok(recorded_ack_ts.entries[0].packet_number == pn0 && recorded_ack_ts.entries[0].timestamp == (500 << 2));
+        ok(!isfinite(recorded_ack_ts.entries[0].sent_at) && recorded_ack_ts.entries[0].packet_bytes == 0);
     }
 
-    /* reporting a timestamp for a sent 1-RTT packet covered by an earlier lost ACK (not yet acked locally) is valid */
+    /* reporting a timestamp for a sent 1-RTT packet covered by an earlier lost ACK (or marked lost with cc_bytes_in_flight == 0)
+     * still exposes original sent_at and packet_bytes */
     {
         uint8_t fbuf[64], *p = fbuf;
         uint64_t offending = 0;
@@ -6611,6 +6659,7 @@ static void test_ack_receive_timestamps_e2e(void)
         ok(inject_payload(client, QUICLY_EPOCH_1RTT, fbuf, p - fbuf, &offending) == 0);
         ok(recorded_ack_ts.num_calls == 1 && recorded_ack_ts.count == 1);
         ok(recorded_ack_ts.entries[0].packet_number == pn_unacked && recorded_ack_ts.entries[0].timestamp == (500 << 2));
+        ok(recorded_ack_ts.entries[0].sent_at == tx_unacked && recorded_ack_ts.entries[0].packet_bytes == unacked_len);
     }
 
     /* reporting a timestamp for a skipped 1-RTT PN (never transmitted) must fail with PROTOCOL_VIOLATION */
@@ -6742,12 +6791,17 @@ static void test_ack_receive_timestamps_e2e(void)
         memset(&recorded_ack_ts, 0, sizeof(recorded_ack_ts));
 
         cc_test_datagram_t d0a, d0b, d1a, d1b;
+        double mp_tx_t0 = quic_now;
         uint64_t pn_p0_a = client->path_spaces[0]->recovery->packet_number;
         cc_test_send_datagram(client, 0, &d0a);
+        quic_now += 2;
+        double mp_tx_t1 = quic_now;
         uint64_t pn_p0_b = client->path_spaces[0]->recovery->packet_number;
         cc_test_send_datagram(client, 0, &d0b);
         uint64_t pn_p1_a = client->path_spaces[1]->recovery->packet_number;
         cc_test_send_datagram(client, 1, &d1a);
+        quic_now += 3;
+        double mp_tx_t2 = quic_now;
         uint64_t pn_p1_b = client->path_spaces[1]->recovery->packet_number;
         cc_test_send_datagram(client, 1, &d1b);
 
@@ -6775,10 +6829,18 @@ static void test_ack_receive_timestamps_e2e(void)
         ok(recorded_ack_ts.per_path_entries[0][0].packet_number == pn_p0_b &&
            recorded_ack_ts.per_path_entries[0][1].packet_number == pn_p0_a);
         ok(recorded_ack_ts.per_path_entries[0][0].timestamp - recorded_ack_ts.per_path_entries[0][1].timestamp == 250);
+        ok(recorded_ack_ts.per_path_entries[0][0].sent_at == mp_tx_t1 &&
+           recorded_ack_ts.per_path_entries[0][0].packet_bytes == d0b.datagram.iov_len);
+        ok(recorded_ack_ts.per_path_entries[0][1].sent_at == mp_tx_t0 &&
+           recorded_ack_ts.per_path_entries[0][1].packet_bytes == d0a.datagram.iov_len);
         ok(recorded_ack_ts.per_path_calls[1] == 1 && recorded_ack_ts.per_path_count[1] == 2);
         ok(recorded_ack_ts.per_path_entries[1][0].packet_number == pn_p1_b &&
            recorded_ack_ts.per_path_entries[1][1].packet_number == pn_p1_a);
         ok(recorded_ack_ts.per_path_entries[1][0].timestamp - recorded_ack_ts.per_path_entries[1][1].timestamp == 400);
+        ok(recorded_ack_ts.per_path_entries[1][0].sent_at == mp_tx_t2 &&
+           recorded_ack_ts.per_path_entries[1][0].packet_bytes == d1b.datagram.iov_len);
+        ok(recorded_ack_ts.per_path_entries[1][1].sent_at == mp_tx_t1 &&
+           recorded_ack_ts.per_path_entries[1][1].packet_bytes == d1a.datagram.iov_len);
 
         /* per-path PN isolation: a PN skipped on path 1 (even though sent in 1-RTT on path 0) is rejected for path_id = 1 */
         client->path_spaces[1]->recovery->next_pn_to_skip = client->path_spaces[1]->recovery->packet_number + 1;

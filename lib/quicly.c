@@ -1328,6 +1328,7 @@ size_t quicly_decode_packet(quicly_context_t *ctx, quicly_decoded_packet_t *pack
     packet->first_packet = *off == 0;
     packet->token = ptls_iovec_init(NULL, 0);
     packet->decrypted.pn = UINT64_MAX;
+    packet->receive_delay = 0;
     packet->ecn = 0; /* non-ECT */
     packet->path_id = 0;
     packet->inferior_path = 0; /* applications that know better set this explicitly after decoding */
@@ -6103,6 +6104,7 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
         packet_bytes_in_flight = 0;
     }
     if (quicly_sentmap_is_open(&ps->recovery->loss.sentmap)) {
+        ps->recovery->loss.sentmap._pending_packet->data.packet.packet_bytes = (uint16_t)(s->dst - s->target.first_byte_at);
         if (s->target.ack_eliciting)
             ps->recovery->loss.sentmap._pending_packet->data.packet.ack_eliciting = 1;
         quicly_sentmap_commit(&ps->recovery->loss.sentmap, (uint16_t)packet_bytes_in_flight, on_promoted_path);
@@ -9509,12 +9511,14 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     if (frame->largest_acknowledged >= ack_ps->recovery->packet_number)
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
+    quicly_ack_receive_timestamp_t ts_samples[QUICLY_MAX_RECEIVE_TIMESTAMPS];
     if (is_receive_timestamps && frame->num_receive_timestamps != 0) {
         /* validate that every reported receive timestamp refers to an application-space packet sent on this path (allowing packets
-         * covered by an earlier lost ACK) */
+         * covered by an earlier lost ACK), and attach sent_at / packet_bytes from sentmap before newly acked entries are evicted */
         assert(state->epoch == QUICLY_EPOCH_1RTT && conn->application != NULL);
         assert(frame->total_receive_timestamps == frame->num_receive_timestamps);
         quicly_path_recovery_t *rec = ack_ps->recovery;
+        int need_sentmap_lookup = conn->super.ctx->ack_receive_timestamps != NULL;
         for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
             uint64_t pn = frame->receive_timestamps[i].packet_number;
             if (rec->first_sent_pn == UINT64_MAX || pn < rec->first_sent_pn)
@@ -9523,13 +9527,43 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
                 if (!ranges_contains_range(&rec->sent_pns, pn, pn + 1))
                     return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
             } else {
-                quicly_sentmap_iter_t check_iter;
-                const quicly_sent_packet_t *sent;
-                quicly_sentmap_init_iter(&rec->loss.sentmap, &check_iter);
-                while ((sent = quicly_sentmap_get(&check_iter))->packet_number < pn)
+                need_sentmap_lookup = 1;
+            }
+            ts_samples[i] = (quicly_ack_receive_timestamp_t){
+                .packet_number = pn,
+                .timestamp = frame->receive_timestamps[i].timestamp,
+                .sent_at = INFINITY,
+                .packet_bytes = 0,
+            };
+        }
+        if (need_sentmap_lookup) {
+            uint8_t order[QUICLY_MAX_RECEIVE_TIMESTAMPS];
+            for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
+                uint8_t idx = (uint8_t)(frame->num_receive_timestamps - 1 - i);
+                uint64_t pn = ts_samples[idx].packet_number;
+                size_t j = i;
+                while (j > 0 && ts_samples[order[j - 1]].packet_number > pn) {
+                    order[j] = order[j - 1];
+                    --j;
+                }
+                order[j] = idx;
+            }
+            quicly_sentmap_iter_t check_iter;
+            const quicly_sent_packet_t *sent;
+            quicly_sentmap_init_iter(&rec->loss.sentmap, &check_iter);
+            sent = quicly_sentmap_get(&check_iter);
+            for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
+                quicly_ack_receive_timestamp_t *sample = &ts_samples[order[i]];
+                while (sent->packet_number < sample->packet_number) {
                     quicly_sentmap_skip(&check_iter);
-                if (sent->packet_number == pn && (sent->ack_epoch != QUICLY_EPOCH_1RTT || sent->skipped))
-                    return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+                    sent = quicly_sentmap_get(&check_iter);
+                }
+                if (sent->packet_number == sample->packet_number) {
+                    if (sent->ack_epoch != QUICLY_EPOCH_1RTT || sent->skipped)
+                        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+                    sample->sent_at = sent->sent_at;
+                    sample->packet_bytes = sent->packet_bytes;
+                }
             }
         }
     }
@@ -9715,8 +9749,8 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     setup_next_send(conn);
 
     if (is_receive_timestamps && conn->super.ctx->ack_receive_timestamps != NULL) {
-        conn->super.ctx->ack_receive_timestamps->cb(conn->super.ctx->ack_receive_timestamps, conn, path_id,
-                                                    frame->receive_timestamps, frame->num_receive_timestamps);
+        conn->super.ctx->ack_receive_timestamps->cb(conn->super.ctx->ack_receive_timestamps, conn, path_id, ts_samples,
+                                                    frame->num_receive_timestamps);
         if (conn->super.state >= QUICLY_STATE_CLOSING)
             return QUICLY_ERROR_IS_CLOSING;
     }
@@ -11071,7 +11105,8 @@ quicly_error_t quicly_accept(quicly_conn_t **conn, quicly_context_t *ctx, struct
     if ((ret = handle_payload(*conn, QUICLY_EPOCH_INITIAL, 0, packet, payload.base, payload.len, &offending_frame_type,
                               &is_ack_only, &is_probe_only)) != 0)
         goto Exit;
-    if ((ret = record_receipt(&(*conn)->initial->super, pn, packet->ecn, 0, (*conn)->stash.now_double,
+    double received_at = (*conn)->stash.now_double - (packet->receive_delay > 0 ? packet->receive_delay : 0);
+    if ((ret = record_receipt(&(*conn)->initial->super, pn, packet->ecn, 0, received_at,
                               &(*conn)->initial->super.send_ack_at, &(*conn)->super.stats.num_packets.received_out_of_order)) != 0)
         goto Exit;
 
@@ -11499,7 +11534,8 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
         }
     }
     if (conn->super.state < QUICLY_STATE_CLOSING) {
-        double received_at = conn->stash.now_double - (receive_delay >= 0 ? receive_delay : 0);
+        double delay = receive_delay >= 0 ? receive_delay : (packet->receive_delay > 0 ? packet->receive_delay : 0);
+        double received_at = conn->stash.now_double - delay;
         if ((ret = record_receipt(*space, pn, packet->ecn, is_ack_only, received_at, &(*space)->send_ack_at,
                                   &conn->super.stats.num_packets.received_out_of_order)) != 0)
             goto Exit;
@@ -11610,7 +11646,7 @@ quicly_error_t quicly_receive(quicly_conn_t *conn, struct sockaddr *dest_addr, s
                 goto Exit;
             }
             delayed->next = NULL;
-            delayed->at = conn->stash.now_double;
+            delayed->at = conn->stash.now_double - (packet->receive_delay > 0 ? packet->receive_delay : 0);
             set_address(&delayed->dest_addr, dest_addr);
             set_address(&delayed->src_addr, src_addr);
             delayed->packet = *packet;
