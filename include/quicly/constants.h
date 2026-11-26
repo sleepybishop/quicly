@@ -72,6 +72,7 @@ extern "C" {
 #define QUICLY_DEFAULT_PACKET_TOLERANCE 2
 #define QUICLY_MAX_PACKET_TOLERANCE 10
 #define QUICLY_FIRST_ACK_FREQUENCY_LOSS_EPISODE 4
+#define QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT 20
 
 /**
  * 3 * ln(1.5) scaled by 1024; under a fluid model, minimum multiplier that stasifies per-CWND growth of x is

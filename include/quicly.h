@@ -155,6 +155,9 @@ QUICLY_CALLBACK_TYPE(quicly_error_t, stream_open, quicly_stream_t *stream);
  *
  */
 QUICLY_CALLBACK_TYPE(void, receive_datagram_frame, quicly_conn_t *conn, ptls_iovec_t payload);
+/* called when an ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame is received */
+QUICLY_CALLBACK_TYPE(void, ack_receive_timestamps, quicly_conn_t *conn, uint64_t path_id,
+                     const quicly_receive_timestamp_t *timestamps, size_t num_timestamps);
 /**
  * Called when the connection is closed (i.e., when entering the closing or draining state). Otherwise the callback is not called;
  * e.g., when `quicly_free` is called directly while the connection is in the connected state. Call `quicly_get_close_reason` to
@@ -304,6 +307,11 @@ typedef struct st_quicly_transport_parameters_t {
      * initial_max_path_id transport parameter (RFC 10069)
      */
     uint64_t initial_max_path_id;
+    /* maximum number of receive timestamps per ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame; 0 disables the
+     * extension, local values are capped at QUICLY_MAX_RECEIVE_TIMESTAMPS */
+    uint64_t max_receive_timestamps_per_ack;
+    /* exponent used to scale receive timestamp deltas (at most QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT) */
+    uint8_t receive_timestamps_exponent;
 } quicly_transport_parameters_t;
 
 typedef struct st_quicly_salt_t {
@@ -403,6 +411,8 @@ struct st_quicly_context_t {
      * callback for receiving datagram frame
      */
     quicly_receive_datagram_frame_t *receive_datagram_frame;
+    /* optional callback for receiving ACK_RECEIVE_TIMESTAMPS and PATH_ACK_RECEIVE_TIMESTAMPS frames */
+    quicly_ack_receive_timestamps_t *ack_receive_timestamps;
     /**
      * callback called when a connection enters closing or draining
      */
@@ -659,7 +669,8 @@ struct st_quicly_conn_streamgroup_state_t {
             max_streams_bidi, max_streams_uni, data_blocked, stream_data_blocked, streams_blocked, new_connection_id,              \
             retire_connection_id, path_challenge, path_response, transport_close, application_close, handshake_done, datagram,     \
             ack_frequency, immediate_ack, reset_stream_at, path_ack, path_abandon, path_status, path_new_connection_id,            \
-            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked;                                              \
+            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked, ack_receive_timestamps,                      \
+            path_ack_receive_timestamps;                                                                                           \
     } num_frames_received, num_frames_sent;                                                                                        \
     struct {                                                                                                                       \
         /**                                                                                                                        \
@@ -894,7 +905,9 @@ typedef struct st_quicly_path_stats_t {
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_retire_connection_id, dir, apply)                                                      \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(max_path_id, dir, apply)                                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(paths_blocked, dir, apply)                                                                 \
-    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)                                                             \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(ack_receive_timestamps, dir, apply)                                                        \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_ack_receive_timestamps, dir, apply)
 
 #define QUICLY_STATS_FOREACH_TRANSPORT_COUNTERS(apply)                                                                             \
     apply(num_paths.created, "num-paths.created")                                                                                  \

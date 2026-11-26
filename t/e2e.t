@@ -620,6 +620,46 @@ subtest "reliable-reset" => sub {
     unlike $events, qr/"type":"reset_stream_at_receive"/, "RESET_STREAM_AT is withheld from such a client";
 };
 
+subtest "receive-timestamps" => sub {
+    unlink "$tempdir/session";
+    {
+        my $guard = spawn_server("--receive-timestamps", "32:2");
+
+        my $stats = `$cli --receive-timestamps 16:1 -s $tempdir/session -e $tempdir/events -p /12000 127.0.0.1 $port 2>&1 > $tempdir/resp`;
+        is slurp_file("$tempdir/resp"), "hello world\n" x 1000, "response delivered";
+        like $stats, qr/ack-receive-timestamps-frames-sent:\s*[1-9]\d*/, "client sent ACK_RECEIVE_TIMESTAMPS";
+        like $stats, qr/ack-receive-timestamps-frames-received:\s*[1-9]\d*/, "client received ACK_RECEIVE_TIMESTAMPS";
+
+        my $events = slurp_file("$tempdir/events");
+        like $events, qr/"type":"ack_receive_timestamp_received",.*"path_id":0,"pn":\d+,"timestamp":\d+/, "timestamp events logged";
+
+        if (system("which python3 > /dev/null 2>&1") == 0) {
+            my $qlog = `misc/qlog-adapter.py < $tempdir/events`;
+            is $?, 0, "qlog-adapter handles receive-timestamps traces";
+        }
+
+        ok -e "$tempdir/session", "session saved";
+        my ($token, $ticket, $params) = unpack "(n/a*)3", slurp_file("$tempdir/session");
+        my $max_ts_id = pack "H*", "9fed5311";
+        my $ts_exp_id = pack "H*", "9fed5312";
+        is index($params, $max_ts_id), -1, "max_receive_timestamps_per_ack omitted from saved session";
+        is index($params, $ts_exp_id), -1, "receive_timestamps_exponent omitted from saved session";
+
+        isnt system("$cli --receive-timestamps 16:256 127.0.0.1 $port 2> /dev/null"), 0, "rejects narrowed exponent > 20";
+        isnt system("$cli --receive-timestamps -1 127.0.0.1 $port 2> /dev/null"), 0, "rejects negative max_receive_timestamps_per_ack";
+        isnt system("$cli --receive-timestamps 65 127.0.0.1 $port 2> /dev/null"), 0, "rejects max_receive_timestamps_per_ack > capacity";
+        isnt system("$cli --receive-timestamps 16:1:2 127.0.0.1 $port 2> /dev/null"), 0, "rejects extra trailing colon";
+    }
+
+    {
+        my $mp_guard = spawn_server("--initial-max-path-id", "3", "--receive-timestamps", "32:2");
+        my $mp_stats = `$cli --initial-max-path-id 3 --receive-timestamps 16:1 -p /12000 127.0.0.1 $port 2>&1 > $tempdir/mp-resp`;
+        is slurp_file("$tempdir/mp-resp"), "hello world\n" x 1000, "multipath response delivered";
+        like $mp_stats, qr/path-ack-receive-timestamps-frames-sent:\s*[1-9]\d*/, "client sent PATH_ACK_RECEIVE_TIMESTAMPS";
+        like $mp_stats, qr/path-ack-receive-timestamps-frames-received:\s*[1-9]\d*/, "client received PATH_ACK_RECEIVE_TIMESTAMPS";
+    }
+};
+
 subtest "stream-open-after-connection-close" => sub {
     my $server = spawn_server(qw(-e /dev/stderr));
     my $conn = t::RawConnection->new("127.0.0.1", $port, cli => $cli);

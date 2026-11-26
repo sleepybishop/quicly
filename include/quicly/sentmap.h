@@ -60,6 +60,8 @@ typedef struct st_quicly_sent_packet_t {
      * if sent on a promoted path
      */
     uint8_t promoted_path : 1;
+    /* if packet number was intentionally skipped */
+    uint8_t skipped : 1;
     /**
      * number of bytes in-flight for the packet, from the context of CC (becomes zero when deemed lost, but not when PTO fires)
      */

@@ -298,10 +298,225 @@ static void test_multipath_frames(void)
     }
 }
 
+static void test_ack_receive_timestamps(void)
+{
+    quicly_ranges_t ranges;
+    uint8_t buf[512], *end;
+    const uint8_t *src;
+    quicly_ack_frame_t decoded;
+    uint64_t ecn_counts[3] = {0};
+
+    /* worked example from draft-ietf-quic-receive-ts-04 section 4.1 */
+    {
+        static const quicly_receive_timestamp_t ts[] = {
+            {87, 300}, {88, 305}, {89, 310}, {90, 320}, {91, 330}, {96, 350}, {97, 355}, {98, 360}, {99, 370}, {100, 380},
+        };
+        static const uint8_t expected_ts_wire[] = {
+            2,                        /* timestamp range count */
+            0,    4,                  /* delta_la=0, add_cnt=4 */
+            0x41, 0x7c, 10, 10, 5, 5, /* 380 (2-byte varint), 10, 10, 5, 5 */
+            9,    4,                  /* delta_la=9, add_cnt=4 */
+            20,   10,   10, 5,  5,
+        };
+        quicly_ranges_init(&ranges);
+        quicly_ranges_add(&ranges, 87, 92);
+        quicly_ranges_add(&ranges, 96, 101);
+
+        end = quicly_encode_ack_receive_timestamps_frame(buf, buf + sizeof(buf), &ranges, ecn_counts, 7, ts, PTLS_ELEMENTSOF(ts),
+                                                         64, 0);
+        ok(end != NULL);
+        src = buf;
+        ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS);
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, end, &decoded, 0, 64, 0) == 0);
+        ok(src == end);
+        ok(decoded.largest_acknowledged == 100);
+        ok(decoded.ack_delay == 7);
+        ok(decoded.num_gaps == 1);
+        ok(decoded.receive_timestamps_encoded.len == sizeof(expected_ts_wire));
+        ok(memcmp(decoded.receive_timestamps_encoded.base, expected_ts_wire, sizeof(expected_ts_wire)) == 0);
+        ok(decoded.num_receive_timestamps == 10);
+        ok(decoded.total_receive_timestamps == 10);
+        for (size_t i = 0; i < 10; ++i) {
+            size_t rev = 9 - i;
+            ok(decoded.receive_timestamps[i].packet_number == ts[rev].packet_number);
+            ok(decoded.receive_timestamps[i].timestamp == ts[rev].timestamp);
+        }
+        quicly_ranges_clear(&ranges);
+    }
+
+    /* ECN, exponent scaling, out-of-order packet numbers across ranges, and PATH_ACK_RECEIVE_TIMESTAMPS(_ECN) */
+    {
+        static const quicly_receive_timestamp_t ts[] = {
+            {10, 1000},
+            {12, 1016},
+            {11, 1040},
+        };
+        uint64_t ecn[3] = {5, 6, 1}, path_id = 0;
+        quicly_ranges_init(&ranges);
+        quicly_ranges_add(&ranges, 10, 13);
+
+        end = quicly_encode_ack_receive_timestamps_frame(buf, buf + sizeof(buf), &ranges, ecn, 3, ts, PTLS_ELEMENTSOF(ts), 10, 3);
+        ok(end != NULL);
+        src = buf;
+        ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS_ECN);
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, end, &decoded, 1, 10, 3) == 0);
+        ok(src == end);
+        ok(decoded.ecn_counts[0] == 5 && decoded.ecn_counts[1] == 6 && decoded.ecn_counts[2] == 1);
+        ok(decoded.num_receive_timestamps == 3);
+        ok(decoded.receive_timestamps[0].packet_number == 11 && decoded.receive_timestamps[0].timestamp == 1040);
+        ok(decoded.receive_timestamps[1].packet_number == 12 && decoded.receive_timestamps[1].timestamp == 1016);
+        ok(decoded.receive_timestamps[2].packet_number == 10 && decoded.receive_timestamps[2].timestamp == 1000);
+
+        for (int is_ecn = 0; is_ecn < 2; ++is_ecn) {
+            end = quicly_encode_path_ack_receive_timestamps_frame(buf, buf + sizeof(buf), 3, &ranges, is_ecn ? ecn : ecn_counts, 5,
+                                                                  ts, PTLS_ELEMENTSOF(ts), 10, 3);
+            ok(end != NULL);
+            src = buf;
+            ok(quicly_decodev(&src, end) ==
+               (is_ecn ? QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN : QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS));
+            ok(quicly_decode_path_ack_receive_timestamps_frame(&src, end, &path_id, &decoded, is_ecn, 10, 3) == 0);
+            ok(src == end && path_id == 3 && decoded.ack_delay == 5 && decoded.num_receive_timestamps == 3);
+            if (is_ecn)
+                ok(decoded.ecn_counts[0] == 5 && decoded.ecn_counts[1] == 6 && decoded.ecn_counts[2] == 1);
+            ok(decoded.receive_timestamps[0].packet_number == 11 && decoded.receive_timestamps[0].timestamp == 1040);
+            ok(decoded.receive_timestamps[1].packet_number == 12 && decoded.receive_timestamps[1].timestamp == 1016);
+            ok(decoded.receive_timestamps[2].packet_number == 10 && decoded.receive_timestamps[2].timestamp == 1000);
+            src = buf;
+            (void)quicly_decodev(&src, end);
+            ok(quicly_decode_path_ack_receive_timestamps_frame(&src, end - 1, &path_id, &decoded, is_ecn, 10, 3) ==
+               QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+        }
+
+        /* max_timestamps cap retains most recently received packets */
+        end = quicly_encode_ack_receive_timestamps_frame(buf, buf + sizeof(buf), &ranges, ecn_counts, 0, ts, PTLS_ELEMENTSOF(ts), 2,
+                                                         0);
+        ok(end != NULL);
+        src = buf;
+        ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS);
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, end, &decoded, 0, 2, 0) == 0);
+        ok(src == end);
+        ok(decoded.num_receive_timestamps == 2);
+        ok(decoded.receive_timestamps[0].packet_number == 11 && decoded.receive_timestamps[0].timestamp == 1040);
+        ok(decoded.receive_timestamps[1].packet_number == 12 && decoded.receive_timestamps[1].timestamp == 1016);
+
+        /* zero timestamps emits timestamp_range_count = 0 */
+        end = quicly_encode_ack_receive_timestamps_frame(buf, buf + sizeof(buf), &ranges, ecn_counts, 0, NULL, 0, 10, 0);
+        ok(end != NULL);
+        src = buf;
+        ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS);
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, end, &decoded, 0, 10, 0) == 0);
+        ok(src == end && decoded.num_receive_timestamps == 0 && decoded.total_receive_timestamps == 0);
+
+        quicly_ranges_clear(&ranges);
+    }
+
+    /* buffer truncation fits newest timestamps without overrunning dst_end (both single-path and multipath) */
+    {
+        quicly_receive_timestamp_t ts[16];
+        quicly_ranges_init(&ranges);
+        quicly_ranges_add(&ranges, 0, 16);
+        for (size_t i = 0; i < 16; ++i)
+            ts[i] = (quicly_receive_timestamp_t){.packet_number = i, .timestamp = 1000 + i * 100};
+
+        uint8_t *full_end =
+            quicly_encode_ack_receive_timestamps_frame(buf, buf + sizeof(buf), &ranges, ecn_counts, 0, ts, 16, 16, 0);
+        ok(full_end != NULL);
+        size_t full_len = (size_t)(full_end - buf);
+        size_t prev_count = 16;
+        for (size_t cap = full_len; cap >= QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY; --cap) {
+            end = quicly_encode_ack_receive_timestamps_frame(buf, buf + cap, &ranges, ecn_counts, 0, ts, 16, 16, 0);
+            if (end == NULL)
+                continue;
+            ok((size_t)(end - buf) <= cap);
+            src = buf;
+            ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS);
+            ok(quicly_decode_ack_receive_timestamps_frame(&src, end, &decoded, 0, 16, 0) == 0);
+            ok(src == end);
+            ok(decoded.num_receive_timestamps <= prev_count);
+            for (size_t i = 0; i < decoded.num_receive_timestamps; ++i)
+                ok(decoded.receive_timestamps[i].packet_number == 15 - i);
+            prev_count = decoded.num_receive_timestamps;
+        }
+        ok(quicly_encode_ack_receive_timestamps_frame(buf, buf + QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY - 1, &ranges,
+                                                      ecn_counts, 0, ts, 16, 16, 0) == NULL);
+
+        full_end =
+            quicly_encode_path_ack_receive_timestamps_frame(buf, buf + sizeof(buf), 2, &ranges, ecn_counts, 0, ts, 16, 16, 0);
+        ok(full_end != NULL);
+        full_len = (size_t)(full_end - buf);
+        prev_count = 16;
+        for (size_t cap = full_len; cap >= QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY; --cap) {
+            uint64_t path_id = 0;
+            end = quicly_encode_path_ack_receive_timestamps_frame(buf, buf + cap, 2, &ranges, ecn_counts, 0, ts, 16, 16, 0);
+            if (end == NULL)
+                continue;
+            ok((size_t)(end - buf) <= cap);
+            src = buf;
+            ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS);
+            ok(quicly_decode_path_ack_receive_timestamps_frame(&src, end, &path_id, &decoded, 0, 16, 0) == 0);
+            ok(src == end && path_id == 2);
+            ok(decoded.num_receive_timestamps <= prev_count);
+            for (size_t i = 0; i < decoded.num_receive_timestamps; ++i)
+                ok(decoded.receive_timestamps[i].packet_number == 15 - i);
+            prev_count = decoded.num_receive_timestamps;
+        }
+        ok(quicly_encode_path_ack_receive_timestamps_frame(buf, buf + QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY - 1, 2,
+                                                           &ranges, ecn_counts, 0, ts, 16, 16, 0) == NULL);
+        quicly_ranges_clear(&ranges);
+    }
+
+    /* decode error cases */
+    {
+        /* negative PN via delta_largest_acked > largest_acknowledged */
+        const uint8_t neg_la[] = {2, 0, 0, 2, 1, 3, 0, 10};
+        src = neg_la;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, neg_la + sizeof(neg_la), &decoded, 0, 10, 0) ==
+           QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+
+        /* negative PN via additional_count > range_largest_pn */
+        const uint8_t neg_add[] = {2, 0, 0, 2, 1, 1, 2, 10, 1, 1};
+        src = neg_add;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, neg_add + sizeof(neg_add), &decoded, 0, 10, 0) ==
+           QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+
+        /* timestamp underflow below basis within range */
+        const uint8_t underflow1[] = {2, 0, 0, 2, 1, 0, 1, 10, 11};
+        src = underflow1;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, underflow1 + sizeof(underflow1), &decoded, 0, 10, 0) ==
+           QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+
+        /* timestamp underflow across ranges */
+        const uint8_t underflow2[] = {2, 0, 0, 2, 2, 0, 0, 10, 2, 0, 11};
+        src = underflow2;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, underflow2 + sizeof(underflow2), &decoded, 0, 10, 0) ==
+           QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+
+        /* scaled delta exceeding 2^62 - 1 when exponent > 0 */
+        uint8_t overflow_buf[32], *p = overflow_buf;
+        p = quicly_encodev(p, 0); /* largest_acked */
+        p = quicly_encodev(p, 0); /* ack_delay */
+        p = quicly_encodev(p, 0); /* num_gaps */
+        p = quicly_encodev(p, 0); /* first_ack_range */
+        p = quicly_encodev(p, 1); /* range_count */
+        p = quicly_encodev(p, 0); /* delta_la */
+        p = quicly_encodev(p, 0); /* add_cnt */
+        p = quicly_encodev(p, (UINT64_C(0x3fffffffffffffff) >> 1) + 1);
+        src = overflow_buf;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, p, &decoded, 0, 10, 1) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+
+        /* exceeding max_receive_timestamps_per_ack returns PROTOCOL_VIOLATION */
+        const uint8_t too_many[] = {2, 0, 0, 2, 1, 0, 2, 30, 5, 5};
+        src = too_many;
+        ok(quicly_decode_ack_receive_timestamps_frame(&src, too_many + sizeof(too_many), &decoded, 0, 2, 0) ==
+           QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+    }
+}
+
 void test_frame(void)
 {
     subtest("ack-decode", test_ack_decode);
     subtest("ack-encode", test_ack_encode);
+    subtest("ack-receive-timestamps", test_ack_receive_timestamps);
     subtest("multipath-frames", test_multipath_frames);
     subtest("mozquic", test_mozquic);
 }

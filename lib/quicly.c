@@ -65,6 +65,8 @@
 #define QUICLY_TRANSPORT_PARAMETER_ID_RETRY_SOURCE_CONNECTION_ID 16
 #define QUICLY_TRANSPORT_PARAMETER_ID_RESET_STREAM_AT 29
 #define QUICLY_TRANSPORT_PARAMETER_ID_MAX_DATAGRAM_FRAME_SIZE 32
+#define QUICLY_TRANSPORT_PARAMETER_ID_MAX_RECEIVE_TIMESTAMPS_PER_ACK 0x1fed5311
+#define QUICLY_TRANSPORT_PARAMETER_ID_RECEIVE_TIMESTAMPS_EXPONENT 0x1fed5312
 #define QUICLY_TRANSPORT_PARAMETER_ID_MIN_ACK_DELAY 0xff04de1b
 #define QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_PATH_ID 0x3e
 
@@ -344,6 +346,16 @@ typedef struct st_quicly_path_recovery_t {
     uint32_t egress_aead_path_id;
     uint16_t max_udp_payload_size;
     uint8_t try_jumpstart : 1;
+    struct {
+        quicly_receive_timestamp_t *buf;
+        size_t cap;
+        size_t head;
+        size_t count;
+        uint64_t last_timestamp;
+    } receive_timestamps;
+    quicly_ranges_t sent_pns;
+    uint64_t first_sent_pn;
+    uint64_t sent_pns_pruned_below;
 } quicly_path_recovery_t;
 
 typedef struct st_quicly_path_space_t {
@@ -464,6 +476,10 @@ struct st_quicly_conn_t {
         struct {
             uint64_t next_sequence;
         } ack_frequency;
+        struct {
+            uint64_t max_per_ack;
+            uint8_t exponent;
+        } receive_timestamps;
     } ingress;
     /**
      *
@@ -2402,6 +2418,66 @@ static int is_duplicate_pn(quicly_ranges_t *ack_queue, uint64_t pn, uint64_t nex
     return pn < ack_queue->ranges[i].end;
 }
 
+static int ranges_contains_range(const quicly_ranges_t *ranges, uint64_t start, uint64_t end)
+{
+    assert(start < end);
+    if (ranges->num_ranges == 0 || start < ranges->ranges[0].start || end > ranges->ranges[ranges->num_ranges - 1].end)
+        return 0;
+    size_t i = ranges->num_ranges;
+    while (start < ranges->ranges[--i].start)
+        ;
+    return end <= ranges->ranges[i].end;
+}
+
+static quicly_error_t record_application_sent_pn(quicly_path_recovery_t *recovery, uint64_t pn)
+{
+    quicly_error_t ret;
+
+    if (recovery->first_sent_pn == UINT64_MAX)
+        recovery->first_sent_pn = pn;
+    if (recovery->sent_pns.num_ranges != 0 && recovery->sent_pns.ranges[recovery->sent_pns.num_ranges - 1].end == pn) {
+        recovery->sent_pns.ranges[recovery->sent_pns.num_ranges - 1].end = pn + 1;
+        return 0;
+    }
+    if ((ret = quicly_ranges_add(&recovery->sent_pns, pn, pn + 1)) != 0)
+        return ret;
+    if (recovery->sent_pns.num_ranges > QUICLY_ACK_MAX_GAPS + 1) {
+        size_t drop = recovery->sent_pns.num_ranges - (QUICLY_ACK_MAX_GAPS + 1);
+        recovery->sent_pns_pruned_below = recovery->sent_pns.ranges[drop].start;
+        quicly_ranges_drop_by_range_indices(&recovery->sent_pns, 0, drop);
+    }
+    return 0;
+}
+
+static void record_receive_timestamp(quicly_conn_t *conn, quicly_path_recovery_t *recovery, uint64_t pn, double received_at)
+{
+    uint64_t remote_max = conn->super.remote.transport_params.max_receive_timestamps_per_ack;
+    if (remote_max == 0)
+        return;
+    if (recovery->receive_timestamps.buf == NULL) {
+        size_t cap = remote_max < QUICLY_MAX_RECEIVE_TIMESTAMPS ? (size_t)remote_max : QUICLY_MAX_RECEIVE_TIMESTAMPS;
+        if ((recovery->receive_timestamps.buf = malloc(cap * sizeof(*recovery->receive_timestamps.buf))) == NULL)
+            return;
+        recovery->receive_timestamps.cap = cap;
+    }
+
+    double elapsed_ms = received_at - (double)conn->created_at;
+    /* shift basis back by 2^20 usec so timestamps are positive for every valid exponent */
+    uint64_t ts_usec = (elapsed_ms > 0 ? (uint64_t)llround(elapsed_ms * 1000.0) : 0) + (UINT64_C(1) << 20);
+    if (ts_usec < recovery->receive_timestamps.last_timestamp)
+        ts_usec = recovery->receive_timestamps.last_timestamp;
+    recovery->receive_timestamps.last_timestamp = ts_usec;
+
+    size_t slot;
+    if (recovery->receive_timestamps.count < recovery->receive_timestamps.cap) {
+        slot = (recovery->receive_timestamps.head + recovery->receive_timestamps.count++) % recovery->receive_timestamps.cap;
+    } else {
+        slot = recovery->receive_timestamps.head;
+        recovery->receive_timestamps.head = (recovery->receive_timestamps.head + 1) % recovery->receive_timestamps.cap;
+    }
+    recovery->receive_timestamps.buf[slot] = (quicly_receive_timestamp_t){.packet_number = pn, .timestamp = ts_usec};
+}
+
 static quicly_error_t record_pn(quicly_ranges_t *ranges, uint64_t pn, int *is_out_of_order)
 {
     quicly_error_t ret;
@@ -2771,6 +2847,7 @@ static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_sp
     }
 
     recovery->path_space = ps;
+    recovery->first_sent_pn = UINT64_MAX;
     recovery->key_update_pn = conn->application != NULL && conn->application->one_rtt_writable ? 0 : UINT64_MAX;
     recovery->ecn.state = get_egress_context(conn)->ecn != QUICLY_ECN_MODE_OFF ? QUICLY_ECN_PROBING : QUICLY_ECN_OFF;
     recovery->ecn.probing_started_at = path_index == 0 ? conn->stash.now : INT64_MAX;
@@ -3054,6 +3131,8 @@ static void free_path_space(quicly_path_space_t *ps)
         if (recovery->egress_aead != NULL)
             ptls_aead_free(recovery->egress_aead);
         clear_datagram_queue(&recovery->datagram_frame_payloads);
+        free(recovery->receive_timestamps.buf);
+        quicly_ranges_clear(&recovery->sent_pns);
         quicly_loss_dispose(&recovery->loss);
         free(recovery->pacer);
         /* Path 0's ingress PN space is embedded in the application crypto space. */
@@ -3178,6 +3257,8 @@ static quicly_error_t expire_abandoned_path_state(quicly_conn_t *conn, size_t pa
         space->largest_pn_received_at = INFINITY;
         space->unacked_count = 0;
         space->send_ack_at = INT64_MAX;
+        path->path_space->recovery->receive_timestamps.head = 0;
+        path->path_space->recovery->receive_timestamps.count = 0;
         path->abandoned_at = INT64_MAX;
     } else {
         return destroy_path_state(conn, path_index);
@@ -3722,9 +3803,11 @@ static quicly_error_t apply_stream_frame(quicly_stream_t *stream, quicly_stream_
     return 0;
 }
 
-int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
+static int encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
                                            const quicly_cid_t *original_dcid, const quicly_cid_t *initial_scid,
-                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by)
+                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by,
+                                           uint64_t *advertised_max_receive_timestamps_per_ack,
+                                           uint8_t *advertised_receive_timestamps_exponent)
 {
     int is_handshake = original_dcid != NULL || initial_scid != NULL || retry_scid != NULL || stateless_reset_token != NULL;
     int ret;
@@ -3781,6 +3864,23 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MIN_ACK_DELAY,
                 { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_MAX_ACK_DELAY * 1000 /* in microseconds */); });
     }
+    uint64_t max_receive_timestamps_per_ack = params->max_receive_timestamps_per_ack;
+    uint8_t receive_timestamps_exponent = 0;
+    if (max_receive_timestamps_per_ack != 0) {
+        if (max_receive_timestamps_per_ack > QUICLY_MAX_RECEIVE_TIMESTAMPS)
+            max_receive_timestamps_per_ack = QUICLY_MAX_RECEIVE_TIMESTAMPS;
+        assert(params->receive_timestamps_exponent <= QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT);
+        receive_timestamps_exponent = params->receive_timestamps_exponent;
+        PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MAX_RECEIVE_TIMESTAMPS_PER_ACK,
+                { ptls_buffer_push_quicint(buf, max_receive_timestamps_per_ack); });
+        if (receive_timestamps_exponent != 0)
+            PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_RECEIVE_TIMESTAMPS_EXPONENT,
+                    { ptls_buffer_push_quicint(buf, receive_timestamps_exponent); });
+    }
+    if (advertised_max_receive_timestamps_per_ack != NULL)
+        *advertised_max_receive_timestamps_per_ack = max_receive_timestamps_per_ack;
+    if (advertised_receive_timestamps_exponent != NULL)
+        *advertised_receive_timestamps_exponent = receive_timestamps_exponent;
     if (params->disable_active_migration)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_DISABLE_ACTIVE_MIGRATION, {});
     if (params->reset_stream_at)
@@ -3819,6 +3919,14 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
     ret = 0;
 Exit:
     return ret;
+}
+
+int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
+                                           const quicly_cid_t *original_dcid, const quicly_cid_t *initial_scid,
+                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by)
+{
+    return encode_transport_parameter_list(buf, params, original_dcid, initial_scid, retry_scid, stateless_reset_token, expand_by,
+                                           NULL, NULL);
 }
 
 /**
@@ -3865,7 +3973,7 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
         src = end;                                                                                                                 \
     })
 
-    uint64_t found_bits = 0;
+    uint64_t found_bits = 0, raw_receive_timestamps_exponent = 0;
     quicly_error_t ret;
 
     /* set parameters to their default values */
@@ -4021,6 +4129,18 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
                     goto Exit;
                 }
             });
+            DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_MAX_RECEIVE_TIMESTAMPS_PER_ACK, {
+                if ((params->max_receive_timestamps_per_ack = ptls_decode_quicint(&src, end)) == UINT64_MAX) {
+                    ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+                    goto Exit;
+                }
+            });
+            DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_RECEIVE_TIMESTAMPS_EXPONENT, {
+                if ((raw_receive_timestamps_exponent = ptls_decode_quicint(&src, end)) == UINT64_MAX) {
+                    ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+                    goto Exit;
+                }
+            });
             /* skip unknown extension */
             if (tp_index >= 0)
                 src = end;
@@ -4033,6 +4153,13 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
             ret = QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
             goto Exit;
         }
+    }
+    if (params->max_receive_timestamps_per_ack != 0) {
+        if (raw_receive_timestamps_exponent > QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT) {
+            ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+            goto Exit;
+        }
+        params->receive_timestamps_exponent = (uint8_t)raw_receive_timestamps_exponent;
     }
 
     /* check the absence of CIDs */
@@ -4375,9 +4502,10 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
             conn->local_multipath_enabled = local_multipath_enabled(&local_params);
             conn->super.local.max_path_id = conn->local_multipath_enabled ? local_params.initial_max_path_id : 0;
         }
-        if ((ret = quicly_encode_transport_parameter_list(
+        if ((ret = encode_transport_parameter_list(
                  &conn->crypto.transport_params.buf, &local_params, NULL, &conn->path_spaces[0]->local_cid_set.cids[0].cid, NULL,
-                 NULL, conn->super.ctx->expand_client_hello ? conn->super.ctx->initial_egress_max_udp_payload_size : 0)) != 0)
+                 NULL, conn->super.ctx->expand_client_hello ? conn->super.ctx->initial_egress_max_udp_payload_size : 0,
+                 &conn->ingress.receive_timestamps.max_per_ack, &conn->ingress.receive_timestamps.exponent)) != 0)
             goto Exit;
     }
     conn->crypto.transport_params.ext[0] =
@@ -4504,7 +4632,7 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
             conn->local_multipath_enabled = local_multipath_enabled(&local_params);
             conn->super.local.max_path_id = conn->local_multipath_enabled ? local_params.initial_max_path_id : 0;
         }
-        if ((ret = quicly_encode_transport_parameter_list(
+        if ((ret = encode_transport_parameter_list(
                  &conn->crypto.transport_params.buf, &local_params,
                  needs_cid_auth(conn) || is_retry(conn) ? &conn->super.original_dcid : NULL,
                  needs_cid_auth(conn) ? &ps->local_cid_set.cids[0].cid : NULL,
@@ -4512,7 +4640,7 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
                  conn->super.ctx->cid_encryptor != NULL && ps->local_cid_set.cids[0].cid.len != 0
                      ? ps->local_cid_set.cids[0].stateless_reset_token
                      : NULL,
-                 0)) != 0)
+                 0, &conn->ingress.receive_timestamps.max_per_ack, &conn->ingress.receive_timestamps.exponent)) != 0)
             goto Exit;
     }
     properties->additional_extensions = conn->crypto.transport_params.ext;
@@ -5908,6 +6036,11 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
             conn->super.stats.num_packets.initial_sent++;
             break;
         case QUICLY_PACKET_TYPE_0RTT:
+            if (conn->super.state < QUICLY_STATE_CLOSING && conn->ingress.receive_timestamps.max_per_ack != 0) {
+                quicly_error_t ret;
+                if ((ret = record_application_sent_pn(ps->recovery, ps->recovery->packet_number)) != 0)
+                    return ret;
+            }
             conn->super.stats.num_packets.zero_rtt_sent++;
             break;
         case QUICLY_PACKET_TYPE_HANDSHAKE:
@@ -5919,6 +6052,11 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
             conn->stash.now >= conn->application->cipher.egress.key_update_pn.next_at) {
             int ret;
             if ((ret = update_1rtt_egress_key(conn)) != 0)
+                return ret;
+        }
+        if (conn->super.state < QUICLY_STATE_CLOSING && conn->ingress.receive_timestamps.max_per_ack != 0) {
+            quicly_error_t ret;
+            if ((ret = record_application_sent_pn(ps->recovery, ps->recovery->packet_number)) != 0)
                 return ret;
         }
         if ((conn->application->cipher.egress.key_phase & 1) != 0)
@@ -6015,6 +6153,7 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
             return ret;
         if (quicly_sentmap_allocate(&ps->recovery->loss.sentmap, on_invalid_ack) == NULL)
             return PTLS_ERROR_NO_MEMORY;
+        ps->recovery->loss.sentmap._pending_packet->data.packet.skipped = 1;
         quicly_sentmap_commit(&ps->recovery->loss.sentmap, 0, 0);
         ++ps->recovery->packet_number;
         ps->recovery->next_pn_to_skip = calc_next_pn_to_skip(conn->super.ctx->tls, ps->recovery->packet_number,
@@ -6261,12 +6400,45 @@ static quicly_error_t send_ack(quicly_conn_t *conn, struct st_quicly_pn_space_t 
         ack_delay = 0;
     }
 
+    quicly_path_space_t *ack_ps = conn->application != NULL && conn->application->one_rtt_writable &&
+                                          conn->super.remote.transport_params.max_receive_timestamps_per_ack != 0
+                                      ? find_path_space_by_id(conn, path_id)
+                                      : NULL;
+    int use_receive_timestamps = ack_ps != NULL && ack_ps->recovery != NULL && space == ack_ps->recovery->pn_space;
+    quicly_receive_timestamp_t ts_linear[QUICLY_MAX_RECEIVE_TIMESTAMPS];
+    size_t num_ts = 0;
+    if (use_receive_timestamps) {
+        quicly_path_recovery_t *ack_rec = ack_ps->recovery;
+        num_ts = ack_rec->receive_timestamps.count;
+        for (size_t i = 0; i < num_ts; ++i) {
+            size_t idx = (ack_rec->receive_timestamps.head + i) % ack_rec->receive_timestamps.cap;
+            ts_linear[i] = ack_rec->receive_timestamps.buf[idx];
+        }
+    }
+
 Emit: /* emit an ACK frame */
-    ack_capacity = use_path_ack ? QUICLY_PATH_ACK_FRAME_CAPACITY : QUICLY_ACK_FRAME_CAPACITY;
+    if (use_receive_timestamps) {
+        ack_capacity = use_path_ack ? QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY
+                                    : QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY;
+    } else {
+        ack_capacity = use_path_ack ? QUICLY_PATH_ACK_FRAME_CAPACITY : QUICLY_ACK_FRAME_CAPACITY;
+    }
     if ((ret = do_allocate_frame(conn, s, ack_capacity, ALLOCATE_FRAME_TYPE_NON_ACK_ELICITING)) != 0)
         return ret;
     uint8_t *dst = s->dst;
-    if (use_path_ack) {
+    if (use_receive_timestamps) {
+        if (use_path_ack) {
+            dst = quicly_encode_path_ack_receive_timestamps_frame(
+                dst, s->dst_end, path_id, &space->ack_queue, space->ecn_counts, ack_delay, ts_linear, num_ts,
+                conn->super.remote.transport_params.max_receive_timestamps_per_ack,
+                conn->super.remote.transport_params.receive_timestamps_exponent);
+        } else {
+            dst = quicly_encode_ack_receive_timestamps_frame(
+                dst, s->dst_end, &space->ack_queue, space->ecn_counts, ack_delay, ts_linear, num_ts,
+                conn->super.remote.transport_params.max_receive_timestamps_per_ack,
+                conn->super.remote.transport_params.receive_timestamps_exponent);
+        }
+    } else if (use_path_ack) {
         dst = quicly_encode_path_ack_frame(dst, s->dst_end, path_id, &space->ack_queue, space->ecn_counts, ack_delay);
     } else {
         dst = quicly_encode_ack_frame(dst, s->dst_end, &space->ack_queue, space->ecn_counts, ack_delay);
@@ -6286,10 +6458,18 @@ Emit: /* emit an ACK frame */
         goto Emit;
     }
 
-    if (use_path_ack)
+    if (use_receive_timestamps) {
+        ack_ps->recovery->receive_timestamps.head = 0;
+        ack_ps->recovery->receive_timestamps.count = 0;
+        if (use_path_ack)
+            ++conn->super.stats.num_frames_sent.path_ack_receive_timestamps;
+        else
+            ++conn->super.stats.num_frames_sent.ack_receive_timestamps;
+    } else if (use_path_ack) {
         ++conn->super.stats.num_frames_sent.path_ack;
-    else
+    } else {
         ++conn->super.stats.num_frames_sent.ack;
+    }
     QUICLY_PROBE(ACK_SEND, conn, conn->stash.now, space->ack_queue.ranges[space->ack_queue.num_ranges - 1].end - 1, ack_delay);
     QUICLY_LOG_CONN(ack_send, conn, {
         PTLS_LOG_ELEMENT_NUMBER(largest_acked, space->ack_queue.ranges[space->ack_queue.num_ranges - 1].end - 1);
@@ -6768,6 +6948,11 @@ quicly_error_t discard_sentmap_by_epoch(quicly_conn_t *conn, unsigned ack_epochs
                                                  conn->super.state >= QUICLY_STATE_CLOSING);
         if (ret != 0)
             return ret;
+        if ((ack_epochs & (1u << QUICLY_EPOCH_1RTT)) != 0) {
+            quicly_ranges_clear(&ps->recovery->sent_pns);
+            ps->recovery->first_sent_pn = UINT64_MAX;
+            ps->recovery->sent_pns_pruned_below = 0;
+        }
     }
     return 0;
 }
@@ -9312,10 +9497,42 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     /* The ACK is considered CC-limited if it acknowledges any packet that was sent while CC-limited, or that was sent earlier but
      * was in flight when the sender became CC-limited; see `enter_cc_limited`. */
     int cc_limited = !get_egress_context(conn)->respect_app_limited;
+    int is_receive_timestamps = state->frame_type == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS ||
+                                state->frame_type == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS_ECN ||
+                                state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS ||
+                                state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN;
+    int is_ack_ecn = state->frame_type == QUICLY_FRAME_TYPE_ACK_ECN || state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_ECN ||
+                     state->frame_type == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS_ECN ||
+                     state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN;
 
     /* early bail out if the peer is acking a PN that would have never been sent */
     if (frame->largest_acknowledged >= ack_ps->recovery->packet_number)
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+
+    if (is_receive_timestamps && frame->num_receive_timestamps != 0) {
+        /* validate that every reported receive timestamp refers to an application-space packet sent on this path (allowing packets
+         * covered by an earlier lost ACK) */
+        assert(state->epoch == QUICLY_EPOCH_1RTT && conn->application != NULL);
+        assert(frame->total_receive_timestamps == frame->num_receive_timestamps);
+        quicly_path_recovery_t *rec = ack_ps->recovery;
+        for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
+            uint64_t pn = frame->receive_timestamps[i].packet_number;
+            if (rec->first_sent_pn == UINT64_MAX || pn < rec->first_sent_pn)
+                return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+            if (pn >= rec->sent_pns_pruned_below) {
+                if (!ranges_contains_range(&rec->sent_pns, pn, pn + 1))
+                    return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+            } else {
+                quicly_sentmap_iter_t check_iter;
+                const quicly_sent_packet_t *sent;
+                quicly_sentmap_init_iter(&rec->loss.sentmap, &check_iter);
+                while ((sent = quicly_sentmap_get(&check_iter))->packet_number < pn)
+                    quicly_sentmap_skip(&check_iter);
+                if (sent->packet_number == pn && (sent->ack_epoch != QUICLY_EPOCH_1RTT || sent->skipped))
+                    return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+            }
+        }
+    }
 
     uint64_t pn_acked = frame->smallest_acknowledged;
 
@@ -9437,6 +9654,18 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     QUICLY_PROBE(ACK_DELAY_RECEIVED, conn, conn->stash.now, frame->ack_delay);
     QUICLY_LOG_CONN(ack_delay_received, conn, { PTLS_LOG_ELEMENT_NUMBER(ack_delay, frame->ack_delay); });
 
+    if (is_receive_timestamps) {
+        for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
+            QUICLY_PROBE(ACK_RECEIVE_TIMESTAMP_RECEIVED, conn, conn->stash.now, path_id,
+                         frame->receive_timestamps[i].packet_number, frame->receive_timestamps[i].timestamp);
+            QUICLY_LOG_CONN(ack_receive_timestamp_received, conn, {
+                PTLS_LOG_ELEMENT_NUMBER(path_id, path_id);
+                PTLS_LOG_ELEMENT_NUMBER(pn, frame->receive_timestamps[i].packet_number);
+                PTLS_LOG_ELEMENT_NUMBER(timestamp, frame->receive_timestamps[i].timestamp);
+            });
+        }
+    }
+
     if (largest_newly_acked.pn != UINT64_MAX)
         quicly_ratemeter_on_ack(&ack_ps->recovery->ratemeter, conn->stash.now_double,
                                 ack_ps->recovery->num_packets.bytes_acked, largest_newly_acked.pn,
@@ -9445,9 +9674,7 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     /* ECN feedback is processed before the loss detection engine updates the largest acknowledged, and before OnPacketAckedCC, as
      * L4S feeds it to the marking estimator. */
     quicly_cc_ecn_counts_t ecn_counts;
-    handle_ecn_feedback(conn, ack_ps, state->epoch, frame,
-                        state->frame_type == QUICLY_FRAME_TYPE_ACK_ECN || state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_ECN,
-                        &ecn_counts);
+    handle_ecn_feedback(conn, ack_ps, state->epoch, frame, is_ack_ecn, &ecn_counts);
 
     /* Update loss detection engine on ack. The function uses ack_delay only when the largest_newly_acked is also the largest acked
      * so far. So, it does not matter if the ack_delay being passed in does not apply to the largest_newly_acked. */
@@ -9487,6 +9714,13 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
 
     setup_next_send(conn);
 
+    if (is_receive_timestamps && conn->super.ctx->ack_receive_timestamps != NULL) {
+        conn->super.ctx->ack_receive_timestamps->cb(conn->super.ctx->ack_receive_timestamps, conn, path_id,
+                                                    frame->receive_timestamps, frame->num_receive_timestamps);
+        if (conn->super.state >= QUICLY_STATE_CLOSING)
+            return QUICLY_ERROR_IS_CLOSING;
+    }
+
     return 0;
 }
 
@@ -9496,6 +9730,21 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     quicly_error_t ret;
 
     if ((ret = quicly_decode_ack_frame(&state->src, state->end, &frame, state->frame_type == QUICLY_FRAME_TYPE_ACK_ECN)) != 0)
+        return ret;
+
+    return process_ack_frame_core(conn, state, 0, &frame);
+}
+
+static quicly_error_t handle_ack_receive_timestamps_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
+{
+    quicly_ack_frame_t frame;
+    quicly_error_t ret;
+
+    if (conn->ingress.receive_timestamps.max_per_ack == 0)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = quicly_decode_ack_receive_timestamps_frame(
+             &state->src, state->end, &frame, state->frame_type == QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS_ECN,
+             conn->ingress.receive_timestamps.max_per_ack, conn->ingress.receive_timestamps.exponent)) != 0)
         return ret;
 
     return process_ack_frame_core(conn, state, 0, &frame);
@@ -10046,6 +10295,23 @@ static quicly_error_t handle_path_ack_frame(quicly_conn_t *conn, struct st_quicl
     return process_ack_frame_core(conn, state, path_id, &frame);
 }
 
+static quicly_error_t handle_path_ack_receive_timestamps_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
+{
+    uint64_t path_id;
+    quicly_ack_frame_t frame;
+    quicly_error_t ret;
+
+    if (conn->ingress.receive_timestamps.max_per_ack == 0)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = quicly_decode_path_ack_receive_timestamps_frame(
+             &state->src, state->end, &path_id, &frame,
+             state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN, conn->ingress.receive_timestamps.max_per_ack,
+             conn->ingress.receive_timestamps.exponent)) != 0)
+        return ret;
+
+    return process_ack_frame_core(conn, state, path_id, &frame);
+}
+
 static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
 {
     quicly_path_abandon_frame_t frame;
@@ -10587,6 +10853,10 @@ static quicly_error_t handle_payload(quicly_conn_t *conn, size_t epoch, size_t p
         FRAME( MAX_PATH_ID      , max_path_id   ,  0 ,  0,   0,   1 ,             1 ,       0 ),
         FRAME( PATHS_BLOCKED    , paths_blocked ,  0 ,  0,   0,   1 ,             1 ,       0 ),
         FRAME( PATH_CIDS_BLOCKED , path_cids_blocked ,  0 ,  0,   0,   1 ,         1 ,       0 ),
+        FRAME( ACK_RECEIVE_TIMESTAMPS          , ack_receive_timestamps      ,  0 ,  0 ,  0 ,  1 ,             0 ,       0 ),
+        FRAME( ACK_RECEIVE_TIMESTAMPS_ECN      , ack_receive_timestamps      ,  0 ,  0 ,  0 ,  1 ,             0 ,       0 ),
+        FRAME( PATH_ACK_RECEIVE_TIMESTAMPS     , path_ack_receive_timestamps ,  0 ,  0 ,  0 ,  1 ,             0 ,       0 ),
+        FRAME( PATH_ACK_RECEIVE_TIMESTAMPS_ECN , path_ack_receive_timestamps ,  0 ,  0 ,  0 ,  1 ,             0 ,       0 ),
         /*   +------------------+---------------+-------------------+---------------+---------+ */
 #undef FRAME
         {UINT64_MAX},
@@ -10624,6 +10894,8 @@ static quicly_error_t handle_payload(quicly_conn_t *conn, size_t epoch, size_t p
         }
         /* check if multipath is negotiated for multipath frames */
         if (state.frame_type == QUICLY_FRAME_TYPE_PATH_ACK || state.frame_type == QUICLY_FRAME_TYPE_PATH_ACK_ECN ||
+            state.frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS ||
+            state.frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN ||
             (state.frame_type >= QUICLY_FRAME_TYPE_PATH_ABANDON && state.frame_type <= QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED)) {
             if (!quicly_is_multipath(conn)) {
                 ret = QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
@@ -11227,11 +11499,15 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
         }
     }
     if (conn->super.state < QUICLY_STATE_CLOSING) {
-        if ((ret = record_receipt(*space, pn, packet->ecn, is_ack_only,
-                                  conn->stash.now_double - (receive_delay >= 0 ? receive_delay : 0), &(*space)->send_ack_at,
+        double received_at = conn->stash.now_double - (receive_delay >= 0 ? receive_delay : 0);
+        if ((ret = record_receipt(*space, pn, packet->ecn, is_ack_only, received_at, &(*space)->send_ack_at,
                                   &conn->super.stats.num_packets.received_out_of_order)) != 0)
             goto Exit;
-        if (get_path(conn, path_index)->abandoned && (*space)->unacked_count != 0)
+        struct st_quicly_conn_path_t *recv_path = get_path(conn, path_index);
+        if (conn->application != NULL && recv_path->path_space->recovery != NULL &&
+            *space == recv_path->path_space->recovery->pn_space)
+            record_receive_timestamp(conn, recv_path->path_space->recovery, pn, received_at);
+        if (recv_path->abandoned && (*space)->unacked_count != 0)
             (*space)->send_ack_at = 0;
     }
 
