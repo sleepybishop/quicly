@@ -265,6 +265,11 @@ struct st_quicly_delayed_packet_t {
 
 struct st_quicly_conn_t {
     struct _st_quicly_conn_public_t super;
+    /* Handshake tuple selection ends at the first authenticated Handshake packet, independently of TLS completion. */
+    unsigned handshake_address_locked : 1;
+    /* Byte counter baselines for the server's currently selected handshake tuple. Statistics remain cumulative. */
+    uint64_t handshake_address_bytes_received;
+    uint64_t handshake_address_bytes_sent;
     /**
      * `paths[0]` is the non-probing path that is guaranteed to exist, others are backups that may be NULL
      */
@@ -3761,10 +3766,12 @@ static inline uint64_t calc_amplification_limit_allowance(quicly_conn_t *conn)
 {
     if (conn->super.remote.address_validation.validated)
         return UINT64_MAX;
-    uint64_t budget = conn->super.stats.num_bytes.received * conn->super.ctx->pre_validation_amplification_limit;
-    if (budget <= conn->super.stats.num_bytes.sent)
+    uint64_t budget = (conn->super.stats.num_bytes.received - conn->handshake_address_bytes_received) *
+                      conn->super.ctx->pre_validation_amplification_limit;
+    uint64_t sent = conn->super.stats.num_bytes.sent - conn->handshake_address_bytes_sent;
+    if (budget <= sent)
         return 0;
-    return budget - conn->super.stats.num_bytes.sent;
+    return budget - sent;
 }
 
 /* Helper function to compute send window based on:
@@ -7154,9 +7161,37 @@ static int is_stateless_reset(quicly_conn_t *conn, quicly_decoded_packet_t *deco
     return 0;
 }
 
+/* This only admits a candidate for decryption. It must not mutate the connection or validate an address. */
+static int may_select_handshake_address(quicly_conn_t *conn, quicly_decoded_packet_t *packet)
+{
+    if (conn->handshake_address_locked || conn->super.state >= QUICLY_STATE_CLOSING ||
+        !(quicly_is_client(conn) ? conn->super.ctx->allow_server_handshake_migration
+                                 : conn->super.ctx->allow_client_handshake_migration) ||
+        !QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]) || packet->version != conn->super.version ||
+        packet->cid.dest.encrypted.len == 0)
+        return 0;
+    unsigned type = packet->octets.base[0] & QUICLY_PACKET_TYPE_BITMASK;
+    if (type != QUICLY_PACKET_TYPE_INITIAL && type != QUICLY_PACKET_TYPE_HANDSHAKE)
+        return 0;
+    if (!quicly_is_client(conn) && type == QUICLY_PACKET_TYPE_INITIAL) {
+        const quicly_cid_t *odcid = is_retry(conn) ? &conn->retry_scid : &conn->super.original_dcid;
+        if (quicly_cid_is_equal(odcid, packet->cid.dest.encrypted))
+            return 1;
+    }
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->super.local.cid_set.cids); ++i) {
+        quicly_local_cid_t *cid = &conn->super.local.cid_set.cids[i];
+        if (cid->state != QUICLY_LOCAL_CID_STATE_IDLE && quicly_cid_is_equal(&cid->cid, packet->cid.dest.encrypted))
+            return 1;
+    }
+    return 0;
+}
+
 int quicly_is_destination(quicly_conn_t *conn, struct sockaddr *dest_addr, struct sockaddr *src_addr,
                           quicly_decoded_packet_t *decoded)
 {
+    if (may_select_handshake_address(conn, decoded))
+        goto Found;
+
     if (QUICLY_PACKET_IS_LONG_HEADER(decoded->octets.base[0])) {
         /* long header: validate address, then consult the CID */
         if (compare_socket_address(&conn->paths[0]->address.remote.sa, src_addr) != 0)
@@ -7765,16 +7800,23 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
         PTLS_LOG_ELEMENT_NUMBER(receive_delay, (int64_t)receive_delay);
     });
 
+    int select_handshake_address = may_select_handshake_address(conn, packet);
+    int handshake_address_changed =
+        select_handshake_address &&
+        (compare_socket_address(src_addr, &conn->paths[0]->address.remote.sa) != 0 ||
+         (dest_addr != NULL && dest_addr->sa_family != AF_UNSPEC && conn->paths[0]->address.local.sa.sa_family != AF_UNSPEC &&
+          compare_socket_address(dest_addr, &conn->paths[0]->address.local.sa) != 0));
+
     /* drop packets with invalid server tuple (note: when running as a server, `dest_addr` may not be available depending on the
      * socket option being used */
     if (quicly_is_client(conn)) {
-        if (compare_socket_address(src_addr, &conn->paths[0]->address.remote.sa) != 0) {
+        if (!select_handshake_address && compare_socket_address(src_addr, &conn->paths[0]->address.remote.sa) != 0) {
             ret = QUICLY_ERROR_PACKET_IGNORED;
             goto Exit;
         }
     } else if (dest_addr != NULL && dest_addr->sa_family != AF_UNSPEC) {
         assert(conn->paths[0]->address.local.sa.sa_family != AF_UNSPEC);
-        if (compare_socket_address(dest_addr, &conn->paths[0]->address.local.sa) != 0) {
+        if (!select_handshake_address && compare_socket_address(dest_addr, &conn->paths[0]->address.local.sa) != 0) {
             ret = QUICLY_ERROR_PACKET_IGNORED;
             goto Exit;
         }
@@ -7790,6 +7832,8 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
     for (path_index = 0; path_index < PTLS_ELEMENTSOF(conn->paths); ++path_index)
         if (conn->paths[path_index] != NULL && compare_socket_address(src_addr, &conn->paths[path_index]->address.remote.sa) == 0)
             break;
+    if (select_handshake_address)
+        path_index = 0;
     if (path_index != 0 && !quicly_is_client(conn) &&
         (QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]) || !conn->super.remote.address_validation.validated)) {
         ret = QUICLY_ERROR_PACKET_IGNORED;
@@ -7802,8 +7846,12 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
     }
 
     /* update num_bytes.received which is counted at the datagram-level, when the datagram is received (not when replayed) */
-    if (packet->first_packet && receive_delay < 0)
+    if (packet->first_packet && receive_delay < 0) {
         conn->super.stats.num_bytes.received += packet->datagram_size;
+        /* Off-tuple candidates do not fund replies on the selected tuple, even if decryption fails or the PN is a duplicate. */
+        if (handshake_address_changed && !quicly_is_client(conn))
+            conn->handshake_address_bytes_received += packet->datagram_size;
+    }
 
     switch (conn->super.state) {
     case QUICLY_STATE_CLOSING:
@@ -7964,6 +8012,23 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
         ret = QUICLY_ERROR_PACKET_IGNORED;
         goto Exit;
     }
+    if (select_handshake_address) {
+        struct st_quicly_conn_path_t *path = conn->paths[0];
+        if (handshake_address_changed && !quicly_is_client(conn)) {
+            /* Never transfer the old tuple's token validation or amplification credit to a new one. */
+            conn->super.remote.address_validation.validated = epoch == QUICLY_EPOCH_HANDSHAKE;
+            conn->handshake_address_bytes_received = conn->super.stats.num_bytes.received;
+            if (receive_delay < 0)
+                conn->handshake_address_bytes_received -= packet->datagram_size;
+            conn->handshake_address_bytes_sent = conn->super.stats.num_bytes.sent;
+        }
+        set_address(&path->address.remote, src_addr);
+        if (dest_addr != NULL && dest_addr->sa_family != AF_UNSPEC)
+            set_address(&path->address.local, dest_addr);
+    }
+    if (epoch == QUICLY_EPOCH_HANDSHAKE)
+        conn->handshake_address_locked = 1;
+
     if ((*space)->next_expected_packet_number <= pn)
         (*space)->next_expected_packet_number = pn + 1;
 

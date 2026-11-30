@@ -3549,6 +3549,212 @@ static void do_test_migration_during_handshake(int second_flight_from_orig_addre
     quicly_free(server);
 }
 
+/* Receive a fresh copy: header removal and payload decryption mutate the packet buffer. */
+static quicly_error_t receive_handshake_copy(quicly_conn_t *conn, struct sockaddr *dest, struct sockaddr *src,
+                                             quicly_decoded_packet_t *packet, int corrupt)
+{
+    uint8_t bytes[packet->octets.len];
+    memcpy(bytes, packet->octets.base, sizeof(bytes));
+    if (corrupt)
+        bytes[sizeof(bytes) - 1] ^= 1;
+    quicly_decoded_packet_t copy;
+    size_t off = 0;
+    assert(quicly_decode_packet(conn->super.ctx, &copy, bytes, sizeof(bytes), &off) == sizeof(bytes));
+    copy.datagram_size = packet->datagram_size;
+    copy.first_packet = packet->first_packet;
+    return quicly_receive(conn, dest, src, &copy);
+}
+
+static void do_test_configurable_handshake_migration(int directions, int enabled, int use_cids)
+{
+    quicly_context_t ctx = quic_ctx;
+    quicly_cid_encryptor_t *saved_encryptor = quic_ctx.cid_encryptor;
+    ctx.allow_server_handshake_migration = enabled & 1;
+    ctx.allow_client_handshake_migration = (enabled & 2) != 0;
+    if (use_cids) {
+        ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+                                                             ptls_iovec_init("migration", 9));
+        assert(ctx.cid_encryptor != NULL);
+    }
+    /* decode_packets uses the global test context to decode encrypted CIDs. */
+    quic_ctx.cid_encryptor = ctx.cid_encryptor;
+    struct sockaddr_in server1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001), .sin_port = htons(443)},
+                       server2 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(444)},
+                       client1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000003), .sin_port = htons(12345)},
+                       client2 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000004), .sin_port = htons(12346)};
+    struct sockaddr *server_addr = (void *)((directions & 1) ? &server2 : &server1);
+    struct sockaddr *client_addr = (void *)((directions & 2) ? &client2 : &client1);
+    quicly_conn_t *client, *server;
+    quicly_address_t dest, src;
+    struct iovec datagrams[16];
+    uint8_t buf[16 * ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t packets[64];
+    size_t count = PTLS_ELEMENTSOF(datagrams), num_packets;
+
+    ok(quicly_connect(&client, &ctx, "example.com", (void *)&server1, (void *)&client1, new_master_id(), ptls_iovec_init(NULL, 0),
+                      NULL, NULL, NULL) == 0);
+    ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    num_packets = decode_packets(packets, datagrams, count);
+    ok(num_packets == 1);
+    /* Simulate sending the same Initial to a second server address, as in noq's bootstrap use case. */
+    ok(quicly_accept(&server, &ctx, server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
+
+    count = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(server, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    num_packets = decode_packets(packets, datagrams, count);
+    for (size_t i = 0; i < num_packets; ++i) {
+        int accept = !(directions & 1) || ((enabled & 1) && use_cids);
+        ok(quicly_is_destination(client, (void *)&client1, server_addr, &packets[i]) == accept);
+        if (!accept) {
+            ok(receive_handshake_copy(client, (void *)&client1, server_addr, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+            ok(compare_socket_address(&client->paths[0]->address.remote.sa, (void *)&server1) == 0);
+            goto Exit;
+        }
+        quicly_address_t before = client->paths[0]->address.remote;
+        ok(receive_handshake_copy(client, (void *)&client1, server_addr, &packets[i], 1) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(compare_socket_address(&client->paths[0]->address.remote.sa, &before.sa) == 0);
+        ok(receive_handshake_copy(client, (void *)&client1, server_addr, &packets[i], 0) == 0);
+        ok(compare_socket_address(&client->paths[0]->address.remote.sa, server_addr) == 0);
+        if (client->handshake_address_locked) {
+            struct sockaddr *other = (void *)((directions & 1) ? &server1 : &server2);
+            if (QUICLY_PACKET_IS_LONG_HEADER(packets[i].octets.base[0]))
+                ok(!quicly_is_destination(client, (void *)&client1, other, &packets[i]));
+            ok(receive_handshake_copy(client, (void *)&client1, other, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+            ok(compare_socket_address(&client->paths[0]->address.remote.sa, server_addr) == 0);
+        }
+        /* Replaying an Initial at a different tuple must not move the connection back. */
+        if ((directions & 1) && (packets[i].octets.base[0] & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_INITIAL) {
+            ok(receive_handshake_copy(client, (void *)&client1, (void *)&server1, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+            ok(compare_socket_address(&client->paths[0]->address.remote.sa, server_addr) == 0);
+        }
+    }
+    ok(client->handshake_address_locked);
+    ok(ptls_handshake_is_complete(quicly_get_tls(client)));
+
+    count = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    ok(compare_socket_address(&dest.sa, server_addr) == 0);
+    num_packets = decode_packets(packets, datagrams, count);
+    int saw_handshake = 0;
+    for (size_t i = 0; i < num_packets; ++i) {
+        int accept = !(directions & 2) || ((enabled & 2) && use_cids);
+        ok(quicly_is_destination(server, server_addr, client_addr, &packets[i]) == accept);
+        if (!accept) {
+            ok(receive_handshake_copy(server, server_addr, client_addr, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+            ok(compare_socket_address(&server->paths[0]->address.remote.sa, (void *)&client1) == 0);
+            goto Exit;
+        }
+        quicly_address_t before = server->paths[0]->address.remote;
+        ok(receive_handshake_copy(server, server_addr, client_addr, &packets[i], 1) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(compare_socket_address(&server->paths[0]->address.remote.sa, &before.sa) == 0);
+        ok(receive_handshake_copy(server, server_addr, client_addr, &packets[i], 0) == 0);
+        ok(compare_socket_address(&server->paths[0]->address.remote.sa, client_addr) == 0);
+        if (QUICLY_PACKET_IS_LONG_HEADER(packets[i].octets.base[0]) &&
+            (packets[i].octets.base[0] & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_HANDSHAKE) {
+            saw_handshake = 1;
+            ok(server->handshake_address_locked);
+            /* A second change is rejected even though the configuration remains enabled. */
+            struct sockaddr *other = (void *)((directions & 2) ? &client1 : &client2);
+            ok(!quicly_is_destination(server, server_addr, other, &packets[i]));
+            ok(receive_handshake_copy(server, server_addr, other, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+            ok(compare_socket_address(&server->paths[0]->address.remote.sa, client_addr) == 0);
+        }
+    }
+    ok(saw_handshake);
+    ok(ptls_handshake_is_complete(quicly_get_tls(server)));
+    ok(server->super.remote.address_validation.validated);
+    count = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(server, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    ok(compare_socket_address(&dest.sa, client_addr) == 0);
+    num_packets = decode_packets(packets, datagrams, count);
+    for (size_t i = 0; i < num_packets; ++i)
+        ok(receive_handshake_copy(client, (void *)&client1, server_addr, &packets[i], 0) == 0);
+Exit:
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.cid_encryptor = saved_encryptor;
+    if (use_cids)
+        quicly_free_default_cid_encryptor(ctx.cid_encryptor);
+}
+
+static void test_handshake_migration_amplification(void)
+{
+    quicly_context_t ctx = quic_ctx;
+    ctx.allow_client_handshake_migration = 1;
+    struct sockaddr_in server_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001), .sin_port = htons(443)},
+                       client1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(12345)},
+                       client2 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000003), .sin_port = htons(12346)};
+    quicly_conn_t *client, *server;
+    quicly_address_t dest, src;
+    struct iovec datagrams[16];
+    uint8_t buf[16 * ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t packets[64];
+    size_t count = PTLS_ELEMENTSOF(datagrams);
+
+    ok(quicly_connect(&client, &ctx, "example.com", (void *)&server_addr, (void *)&client1, new_master_id(),
+                      ptls_iovec_init(NULL, 0), NULL, NULL, NULL) == 0);
+    ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(decode_packets(packets, datagrams, count) == 1);
+    ok(quicly_accept(&server, &ctx, (void *)&server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
+    /* Model address validation obtained from a token on the original tuple. */
+    server->super.remote.address_validation.validated = 1;
+    count = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(server, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    /* Drop the server response and retransmit the client's Initial from a new tuple. */
+    quic_now = quicly_get_first_timeout(client);
+    count = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
+    ok(count != 0);
+    size_t num_packets = decode_packets(packets, datagrams, count);
+    ok(num_packets != 0);
+    for (size_t i = 0; i < num_packets; ++i) {
+        ok(quicly_is_destination(server, (void *)&server_addr, (void *)&client2, &packets[i]));
+        quicly_decoded_packet_t wrong_cid = packets[i];
+        uint8_t cid[QUICLY_MAX_CID_LEN_V1];
+        memcpy(cid, wrong_cid.cid.dest.encrypted.base, wrong_cid.cid.dest.encrypted.len);
+        cid[0] ^= 1;
+        wrong_cid.cid.dest.encrypted.base = cid;
+        ok(!quicly_is_destination(server, (void *)&server_addr, (void *)&client2, &wrong_cid));
+        ok(receive_handshake_copy(server, (void *)&server_addr, (void *)&client2, &packets[i], 1) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(server->super.remote.address_validation.validated);
+        ok(compare_socket_address(&server->paths[0]->address.remote.sa, (void *)&client1) == 0);
+        ok(receive_handshake_copy(server, (void *)&server_addr, (void *)&client2, &packets[i], 0) == 0);
+        ok(!server->super.remote.address_validation.validated);
+        ok(!server->handshake_address_locked);
+        ok(compare_socket_address(&server->paths[0]->address.remote.sa, (void *)&client2) == 0);
+        if (i == 0)
+            ok(calc_amplification_limit_allowance(server) == packets[i].datagram_size * ctx.pre_validation_amplification_limit);
+        /* Failed and duplicate packets on the previous tuple cannot roll back selection or add amplification credit. */
+        uint64_t allowance = calc_amplification_limit_allowance(server);
+        ok(receive_handshake_copy(server, (void *)&server_addr, (void *)&client1, &packets[i], 1) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(calc_amplification_limit_allowance(server) == allowance);
+        ok(receive_handshake_copy(server, (void *)&server_addr, (void *)&client1, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(calc_amplification_limit_allowance(server) == allowance);
+        ok(compare_socket_address(&server->paths[0]->address.remote.sa, (void *)&client2) == 0);
+    }
+    quicly_free(client);
+    quicly_free(server);
+}
+
+static void test_configurable_handshake_migration(void)
+{
+    subtest("amplification", test_handshake_migration_amplification);
+    subtest("server-default-off", do_test_configurable_handshake_migration, 1, 0, 1);
+    subtest("client-default-off", do_test_configurable_handshake_migration, 2, 0, 1);
+    subtest("server-wrong-option", do_test_configurable_handshake_migration, 1, 2, 1);
+    subtest("client-wrong-option", do_test_configurable_handshake_migration, 2, 1, 1);
+    subtest("server", do_test_configurable_handshake_migration, 1, 1, 1);
+    subtest("client", do_test_configurable_handshake_migration, 2, 2, 1);
+    subtest("both", do_test_configurable_handshake_migration, 3, 3, 1);
+    subtest("server-zero-cid", do_test_configurable_handshake_migration, 1, 3, 0);
+    subtest("client-zero-cid", do_test_configurable_handshake_migration, 2, 3, 0);
+}
+
 static void test_migration_during_handshake(void)
 {
     subtest("migrate-before-2nd", do_test_migration_during_handshake, 0);
@@ -3798,6 +4004,7 @@ int main(int argc, char **argv)
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
     subtest("migration-during-handshake", test_migration_during_handshake);
+    subtest("configurable-handshake-migration", test_configurable_handshake_migration);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
 
     subtest("stats-foreach", test_stats_foreach);

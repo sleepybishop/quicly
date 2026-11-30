@@ -401,6 +401,17 @@ struct st_quicly_context_t {
      */
     unsigned expand_client_hello : 1;
     /**
+     * (client-only) accept server address changes in Initial and Handshake packets until the first authenticated Handshake
+     * packet is received. Requires a non-empty destination CID. Disabled by default; enabling this relaxes RFC 9000 Section 9.
+     * Retry and Version Negotiation packets cannot select a new address. Later changes use normal migration rules.
+     */
+    unsigned allow_server_handshake_migration : 1;
+    /**
+     * (server-only) accept client address changes under the same restrictions as allow_server_handshake_migration.
+     * A changed tuple loses any token-based address validation and starts with a fresh amplification allowance.
+     */
+    unsigned allow_client_handshake_migration : 1;
+    /**
      * probability of using each alternative egress context, multiplied by 255; `alt_egress_ratio[i]` is the probability of using
      * `egress[i + 1]`. The sum must not exceed 255; the remainder is the probability of using `egress[0]`. All zero (default)
      * means `egress[0]` is always used.
