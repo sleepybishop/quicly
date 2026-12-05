@@ -49,7 +49,19 @@ extern "C" {
 #ifndef QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS
 #define QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS 64
 #endif
-#define QUICLY_MAX_PATHS QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT
+/* maximum concurrent multipath path spaces per connection */
+#ifndef QUICLY_MAX_PATHS
+#define QUICLY_MAX_PATHS 8
+#endif
+/* target local CIDs issued per open multipath path (1 active + 1 spare, RFC 10069) */
+#ifndef QUICLY_MP_LOCAL_CID_LIMIT
+#define QUICLY_MP_LOCAL_CID_LIMIT 2
+#endif
+/* maximum address tuples retained per path space (1 active + candidates) */
+#ifndef QUICLY_MAX_PATH_ADDRESSES
+#define QUICLY_MAX_PATH_ADDRESSES QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT
+#endif
+#define QUICLY_MAX_MP_PATH_ID UINT32_MAX
 #define QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT 2
 #define QUICLY_DEFAULT_MAX_UDP_PAYLOAD_SIZE 65527
 #define QUICLY_MIN_CLIENT_INITIAL_SIZE 1200
@@ -60,22 +72,14 @@ extern "C" {
 #define QUICLY_DEFAULT_PACKET_TOLERANCE 2
 #define QUICLY_MAX_PACKET_TOLERANCE 10
 #define QUICLY_FIRST_ACK_FREQUENCY_LOSS_EPISODE 4
+#define QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT 20
 
-/**
- * 2x multiplied by the scaling factor of 1024.
- * We use of 2x during congestion avoidance, which is different from Linux using 1.25x. The rationale behind this choice is that
- * 1.25x is not sufficiently aggressive immediately after a loss event. Following a loss event, the congestion window (CWND) is
- * halved (i.e., beta), but the RTT remains high for one RTT and SRTT can remain high even loger, since it is a moving average
- * adjusted with each ACK received. Consequently, if the multiplier is set to 1.25x, the calculated send rate could drop to as low
- * as 1.25 * 1/2 = 0.625. By using a 2x multiplier, the send rate is guaranteed to become no less than that immediately before the
- * loss event, which would have been the link throughput. (TODO evaluate if 1.25x (or 1.216 below) is actually better)
- */
-#define QUICLY_DEFAULT_PACING_MULTIPLIER 2048
 /**
  * 3 * ln(1.5) scaled by 1024; under a fluid model, minimum multiplier that stasifies per-CWND growth of x is
  * `K(x) = x / (x - 1) * ln(x)`, where Cubic and ABBA both use x = 1.5.
  */
-#define QUICLY_DEFAULT_PACING_MULTIPLIER_L4S 1246
+#define QUICLY_DEFAULT_PACING_MULTIPLIER 1246
+#define QUICLY_DEFAULT_PACING_MULTIPLIER_L4S QUICLY_DEFAULT_PACING_MULTIPLIER
 
 #define QUICLY_AEAD_TAG_SIZE 16
 

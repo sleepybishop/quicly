@@ -65,6 +65,8 @@ typedef struct st_quicly_sent_packet_t {
     uint8_t expired_before : 1;
     /** distinguishes declared loss from discarding a packet-number space */
     uint8_t declared_lost : 1;
+    /* if packet number was intentionally skipped */
+    uint8_t skipped : 1;
     /**
      * if the packet is a DPLPMTUD probe; retained until the sentmap entry is discarded so that later resets of the PMTUD search do
      * not cause probe loss to be reported as congestion
@@ -74,6 +76,8 @@ typedef struct st_quicly_sent_packet_t {
      * number of bytes in-flight for the packet, from the context of CC (becomes zero when deemed lost, but not when PTO fires)
      */
     uint16_t cc_bytes_in_flight;
+    /* wire size of the QUIC packet in bytes (preserved even if deemed lost or non-ack-eliciting) */
+    uint16_t packet_bytes;
     /**
      * udp payload size for pmtu confirmation and black-hole detection. set on the last ack-eliciting packet in each datagram
      * only, so that loss of coalesced packets counts as a single lost datagram.

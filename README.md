@@ -59,3 +59,27 @@ To run the command as a server, specify the files that contain the certificate a
 ```
 
 For more options, please refer to `./cli --help`.
+
+Handshake migration
+---
+
+Applications that bootstrap a connection through multiple addresses can opt into handshake address selection:
+
+```c
+quicly_context_t ctx = quicly_spec_context;
+/* Configure ctx.tls and ctx.cid_encryptor as usual. */
+ctx.allow_server_handshake_migration = 1; /* clients accept responses from a different server address */
+ctx.allow_client_handshake_migration = 1; /* servers accept a changed client address */
+```
+
+Both options default to zero and independently relax RFC 9000 Section 9's requirement for stable addresses during the handshake.
+They are local policy settings, not negotiated transport parameters. Enable only the directions needed by the application.
+Only Initial and Handshake packets with a matching, non-empty destination connection ID can select a new tuple.
+Applications must route candidate packets by CID using `quicly_is_destination` and deliver them to `quicly_receive`;
+these settings do not duplicate Initials or move UDP sockets.
+
+Address selection occurs after successful packet decryption and duplicate rejection. Initial protection does not authenticate
+peer identity. The first authenticated Handshake packet selects the final tuple and permanently closes the selection window,
+even if TLS has not finished. Retry, Version Negotiation, 0-RTT, and 1-RTT packets cannot select a handshake address.
+Changing the server's selected tuple clears token-based address validation and resets amplification credit to bytes received
+on the new tuple. Later address changes follow the existing migration rules.

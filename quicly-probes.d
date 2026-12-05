@@ -79,6 +79,8 @@ provider quicly {
     probe ack_block_received(struct st_quicly_conn_t *conn, int64_t at, uint64_t ack_block_begin, uint64_t ack_block_end);
     probe ack_delay_received(struct st_quicly_conn_t *conn, int64_t at, uint64_t ack_delay);
     probe ack_send(struct st_quicly_conn_t *conn, int64_t at, uint64_t largest_acked, uint64_t ack_delay);
+    probe ack_receive_timestamp_received(struct st_quicly_conn_t *conn, int64_t at, uint64_t path_id, uint64_t pn,
+                                         uint64_t timestamp);
 
     probe ping_send(struct st_quicly_conn_t *conn, int64_t at);
     probe ping_receive(struct st_quicly_conn_t *conn, int64_t at);

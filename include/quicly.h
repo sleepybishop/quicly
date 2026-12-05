@@ -155,6 +155,19 @@ QUICLY_CALLBACK_TYPE(quicly_error_t, stream_open, quicly_stream_t *stream);
  *
  */
 QUICLY_CALLBACK_TYPE(void, receive_datagram_frame, quicly_conn_t *conn, ptls_iovec_t payload);
+typedef struct st_quicly_ack_receive_timestamp_t {
+    uint64_t packet_number;
+    /* receive timestamp in microseconds relative to peer's arbitrary basis */
+    uint64_t timestamp;
+    /* local send time in milliseconds on ctx->now (INFINITY if already retired from sentmap) */
+    double sent_at;
+    /* wire size of the sent QUIC packet in bytes (0 if already retired from sentmap) */
+    uint16_t packet_bytes;
+} quicly_ack_receive_timestamp_t;
+
+/* called when an ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame is received */
+QUICLY_CALLBACK_TYPE(void, ack_receive_timestamps, quicly_conn_t *conn, uint64_t path_id,
+                     const quicly_ack_receive_timestamp_t *timestamps, size_t num_timestamps);
 /**
  * called synchronously for flexicast control frames; frame->data.key.key borrows packet memory valid only during the callback.
  * frames are delivered statelessly; callers must track per-flow sequence numbers and discard stale or duplicate updates.
@@ -324,6 +337,11 @@ typedef struct st_quicly_transport_parameters_t {
      * initial_max_path_id transport parameter (RFC 10069)
      */
     uint64_t initial_max_path_id;
+    /* maximum number of receive timestamps per ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame; 0 disables the
+     * extension, local values are capped at QUICLY_MAX_RECEIVE_TIMESTAMPS */
+    uint64_t max_receive_timestamps_per_ack;
+    /* exponent used to scale receive timestamp deltas (at most QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT) */
+    uint8_t receive_timestamps_exponent;
     /* grease_quic_bit (RFC 9287) */
     uint8_t grease_quic_bit : 1;
     /* version information (RFC 9368) */
@@ -445,6 +463,8 @@ struct st_quicly_context_t {
      * callback for receiving datagram frame
      */
     quicly_receive_datagram_frame_t *receive_datagram_frame;
+    /* optional callback for receiving ACK_RECEIVE_TIMESTAMPS and PATH_ACK_RECEIVE_TIMESTAMPS frames */
+    quicly_ack_receive_timestamps_t *ack_receive_timestamps;
     /**
      * callback for draft-navarre-quic-flexicast control frames
      */
@@ -485,6 +505,17 @@ struct st_quicly_context_t {
      * expand client hello so that it does not fit into one datagram
      */
     unsigned expand_client_hello : 1;
+    /**
+     * (client-only) accept server address changes in Initial and Handshake packets until the first authenticated Handshake
+     * packet is received. Requires a non-empty destination CID. Disabled by default; enabling this relaxes RFC 9000 Section 9.
+     * Retry and Version Negotiation packets cannot select a new address. Later changes use normal migration rules.
+     */
+    unsigned allow_server_handshake_migration : 1;
+    /**
+     * (server-only) accept client address changes under the same restrictions as allow_server_handshake_migration.
+     * A changed tuple loses any token-based address validation and starts with a fresh amplification allowance.
+     */
+    unsigned allow_client_handshake_migration : 1;
     /**
      * probability of using each alternative egress context, multiplied by 255; `alt_egress_ratio[i]` is the probability of using
      * `egress[i + 1]`. The sum must not exceed 255; the remainder is the probability of using `egress[0]`. All zero (default)
@@ -723,7 +754,8 @@ struct st_quicly_conn_streamgroup_state_t {
             max_streams_bidi, max_streams_uni, data_blocked, stream_data_blocked, streams_blocked, new_connection_id,              \
             retire_connection_id, path_challenge, path_response, transport_close, application_close, handshake_done, datagram,     \
             ack_frequency, immediate_ack, reset_stream_at, path_ack, path_abandon, path_status, path_new_connection_id,            \
-            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked, fc_announce, fc_state, fc_key;               \
+            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked, ack_receive_timestamps,                      \
+            path_ack_receive_timestamps, fc_announce, fc_state, fc_key;                                                                \
     } num_frames_received, num_frames_sent;                                                                                        \
     struct {                                                                                                                       \
         /**                                                                                                                        \
@@ -959,6 +991,8 @@ typedef struct st_quicly_path_stats_t {
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(max_path_id, dir, apply)                                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(paths_blocked, dir, apply)                                                                 \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)                                                             \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(ack_receive_timestamps, dir, apply)                                                        \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_ack_receive_timestamps, dir, apply)                                                 \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_announce, dir, apply)                                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_state, dir, apply)                                                                      \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_key, dir, apply)
@@ -1028,7 +1062,7 @@ typedef struct st_quicly_path_stats_t {
     apply(cc.num_prague_reductions, "cc.num-prague-reductions")                                                                    \
     apply(delivery_rate.latest, "delivery-rate.latest")                                                                            \
     apply(delivery_rate.smoothed, "delivery-rate.smoothed")                                                                        \
-    apply(delivery_rate.stdev, "delivery-rate.stdev")                                                                              \
+    apply(delivery_rate.variation, "delivery-rate.variation")                                                                        \
     apply(num_sentmap_packets_largest, "num-sentmap-packets-largest")
 
 #define QUICLY_STATS_FOREACH(apply)                                                                                                \
@@ -1302,6 +1336,8 @@ typedef struct st_quicly_decoded_packet_t {
         uint64_t pn;
         uint64_t key_phase;
     } decrypted;
+    /* optional delay in milliseconds between packet arrival and quicly_receive / quicly_accept (0 if unset) */
+    double receive_delay;
     /**
      * ECN bits
      */
@@ -1477,6 +1513,10 @@ void quicly_free(quicly_conn_t *conn);
  */
 int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_stats_t *stats);
 /**
+ * invokes `cb` for each allocated primary path slot (`0 .. QUICLY_MAX_PATHS - 1`), stopping early if `cb` returns non-zero.
+ */
+int64_t quicly_foreach_path(quicly_conn_t *conn, void *thunk, int64_t (*cb)(void *thunk, const quicly_path_stats_t *stats));
+/**
  * opens an additional path (RFC 10069; client only)
  */
 quicly_error_t quicly_open_path(quicly_conn_t *conn, struct sockaddr *remote_addr, struct sockaddr *local_addr);
@@ -1485,7 +1525,9 @@ quicly_error_t quicly_open_path(quicly_conn_t *conn, struct sockaddr *remote_add
  */
 quicly_error_t quicly_set_path_status(quicly_conn_t *conn, uint32_t path_id, int is_backup);
 /**
- * abandons a path and schedules PATH_ABANDON (RFC 10069); at least one other usable path must exist
+ * abandons a path and schedules PATH_ABANDON (RFC 10069); at least one other usable path must exist. when invoked from a send
+ * callback on the path currently building a packet batch, teardown is deferred until the batch finishes committing so that
+ * `quicly_send` may still return that batch while requeuing its reliable frames and scheduling PATH_ABANDON for a surviving path.
  */
 quicly_error_t quicly_abandon_path(quicly_conn_t *conn, uint32_t path_id, uint64_t error_code);
 /**
