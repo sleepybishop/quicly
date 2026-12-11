@@ -268,6 +268,8 @@ struct st_quicly_conn_path_t {
      * if the path has completed address and MTU validation
      */
     uint8_t validated : 1;
+    /* application requested an ACK-eliciting liveness probe on this path */
+    uint8_t probe_requested : 1;
     /**
      * when the path was abandoned, or INT64_MAX if not abandoned
      */
@@ -5062,6 +5064,8 @@ static int path_has_pending_control(quicly_conn_t *conn, size_t path_index)
     int app_writable = path_validation_ready(conn);
     if (path_index == 0 && app_writable && conn->application->one_rtt_writable && get_path(conn, 0)->path_response.send_)
         return 1;
+    if (app_writable && get_path(conn, path_index)->probe_requested)
+        return 1;
     uint8_t flows = conn->egress.pending_flows;
     if (path_index != 0)
         flows &= ~((1u << QUICLY_EPOCH_INITIAL) | (1u << QUICLY_EPOCH_HANDSHAKE));
@@ -5389,6 +5393,7 @@ struct st_quicly_send_context_t {
      * That happens because the sender operates at packet-level rather than byte-level.
      */
     ssize_t send_window;
+    uint64_t send_window_min;
     /**
      * location where next frame should be written
      */
@@ -5503,6 +5508,7 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
     if (s->target.ack_eliciting) {
         packet_bytes_in_flight = s->dst - s->target.first_byte_at;
         s->send_window -= packet_bytes_in_flight;
+        s->send_window_min = s->send_window_min > packet_bytes_in_flight ? s->send_window_min - packet_bytes_in_flight : 0;
     } else {
         packet_bytes_in_flight = 0;
     }
@@ -5514,8 +5520,19 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
 
     if (packet_bytes_in_flight != 0) {
         assert((s->path_index == 0 || quicly_is_multipath(conn)) && "CC governs path 0 and data is sent only on that path");
+        uint32_t prev_cwnd = ps->recovery->cc.cwnd;
         ps->recovery->cc.type->cc_on_sent(&ps->recovery->cc, &ps->recovery->loss, (uint32_t)packet_bytes_in_flight,
                                           conn->stash.now);
+        if (ps->recovery->cc.cwnd < prev_cwnd) {
+            uint64_t rem_cwnd = ps->recovery->cc.cwnd > ps->recovery->loss.sentmap.bytes_in_flight
+                                    ? ps->recovery->cc.cwnd - ps->recovery->loss.sentmap.bytes_in_flight
+                                    : 0;
+            /* preserve any remaining PTO or loss-probe allowance */
+            if (rem_cwnd < s->send_window_min)
+                rem_cwnd = s->send_window_min;
+            if (s->send_window > 0 && (uint64_t)s->send_window > rem_cwnd)
+                s->send_window = (ssize_t)rem_cwnd;
+        }
         if (ps->recovery->pacer != NULL)
             quicly_pacer_consume_window(ps->recovery->pacer, packet_bytes_in_flight);
     }
@@ -7382,6 +7399,8 @@ static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_s
             /* after repeated PTOs on a multipath path, requeue the full 1-RTT flight when a healthy path can carry it */
             if (quicly_is_multipath(conn) && conn->initial == NULL && conn->handshake == NULL &&
                 ps->recovery->loss.pto_count >= 2) {
+                if (ps->addrs[0] != NULL)
+                    ps->addrs[0]->probe_requested = 0;
                 size_t mp_bytes = path_has_healthy_alternative(conn, ps) ? SIZE_MAX : bytes_to_mark;
                 if (mp_bytes != 0 && (ret = mark_frames_on_pto(conn, ps, QUICLY_EPOCH_1RTT, &mp_bytes)) != 0)
                     return ret;
@@ -7423,14 +7442,15 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
     }
 
     { /* calculate send window */
-        uint64_t pacer_window = SIZE_MAX;
+        uint64_t pacer_window = SIZE_MAX, amp_window = calc_amplification_limit_allowance(conn, path);
         if (send_ps->recovery->pacer != NULL) {
             uint32_t bytes_per_msec = calc_pacer_send_rate(send_ps);
             pacer_window = quicly_pacer_get_window(send_ps->recovery->pacer, conn->stash.now, bytes_per_msec,
                                                    send_ps->recovery->max_udp_payload_size);
         }
-        s->send_window = calc_send_window(conn, send_ps, min_packets_to_send * send_ps->recovery->max_udp_payload_size,
-                                          calc_amplification_limit_allowance(conn, path), pacer_window, restrict_sending);
+        uint64_t min_bytes = (uint64_t)min_packets_to_send * send_ps->recovery->max_udp_payload_size;
+        s->send_window_min = min_bytes < amp_window ? min_bytes : amp_window;
+        s->send_window = calc_send_window(conn, send_ps, min_bytes, amp_window, pacer_window, restrict_sending);
     }
 
     orig_bytes_inflight = send_ps->recovery->loss.sentmap.bytes_in_flight;
@@ -7558,9 +7578,10 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                 }
             }
             if (!ack_only) {
-                if (min_packets_to_send != 0) {
+                if (min_packets_to_send != 0 || path->probe_requested) {
                     if ((ret = do_allocate_frame(conn, s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0)
                         goto Exit;
+                    path->probe_requested = 0;
                     if (get_epoch(s->current.first_byte) == QUICLY_EPOCH_1RTT &&
                         conn->super.remote.transport_params.min_ack_delay_usec != UINT64_MAX) {
                         *s->dst++ = QUICLY_FRAME_TYPE_IMMEDIATE_ACK;
@@ -11234,6 +11255,18 @@ int64_t quicly_foreach_path(quicly_conn_t *conn, void *thunk, int64_t (*cb)(void
                 return ret;
         }
     }
+    return 0;
+}
+
+int quicly_request_path_probe(quicly_conn_t *conn, size_t path_index)
+{
+    if (conn == NULL || conn->super.state >= QUICLY_STATE_CLOSING || (path_index != 0 && !quicly_is_multipath(conn)) ||
+        !path_validation_ready(conn) || !quicly_is_path_available(conn, path_index))
+        return -1;
+    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
+    if (path->path_challenge.send_at != INT64_MAX || (quicly_is_multipath(conn) && path->path_space->recovery->loss.pto_count >= 2))
+        return -1;
+    path->probe_requested = 1;
     return 0;
 }
 

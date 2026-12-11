@@ -1459,6 +1459,8 @@ quicly_error_t quicly_send_stream(quicly_stream_t *stream, quicly_send_context_t
  * checks if a specific path is available for sending; called by path scheduler
  */
 int quicly_is_path_available(quicly_conn_t *conn, size_t path_index);
+/* request one ACK-eliciting liveness probe on a validated path with 0-RTT or 1-RTT keys; returns 0 or -1 */
+int quicly_request_path_probe(quicly_conn_t *conn, size_t path_index);
 /**
  * returns whether the stream scheduler has data sendable under connection flow control and current application keys.
  */
