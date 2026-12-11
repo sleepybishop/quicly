@@ -36,8 +36,10 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/pacer.h"
 #include "quicly/loss.h"
+#include "quicly/cc-bbr.h"
 
 #define QUICLY_MIN_CWND 2
+#define QUICLY_BBR_DEFAULT_PROBE_RTT_INTERVAL_MS 5000
 /**
  * Reference maximum UDP payload size used for packet-size-neutral congestion control. This is the midpoint of the maximum UDP
  * payload sizes of IPv4 and IPv6 packets carried at an IP MTU of 1500 bytes.
@@ -95,6 +97,9 @@ typedef struct st_quicly_cc_conf_t {
      * if CC growth should be normalized to the reference packet size rather than the path's maximum UDP payload size
      */
     uint8_t normalize_mtu : 1;
+    /* BBR probe_rtt interval in ms (0 = disable periodic probe_rtt);
+     * above 5000 ms, BBR scales min_rtt's filter window to 2x this interval */
+    uint32_t bbr_probe_rtt_interval_ms;
 } quicly_cc_conf_t;
 
 enum en_quicly_cc_rapid_start_state_t {
@@ -298,6 +303,7 @@ typedef struct st_quicly_cc_t {
      * State information specific to the congestion controller implementation.
      */
     union {
+        quicly_cc_bbr_t bbr;
         /**
          * State information shared by Reno, Pico, Cubic, and Cuback.
          */
@@ -506,12 +512,12 @@ struct st_quicly_cc_type_t {
  * The type objects for each CC. These can be used for testing the type of each `quicly_cc_t`.
  */
 extern quicly_cc_type_t quicly_cc_type_reno, quicly_cc_type_cubic, quicly_cc_type_cubic_legacy, quicly_cc_type_pico,
-    quicly_cc_type_cuback;
+    quicly_cc_type_cuback, quicly_cc_type_bbr;
 /**
  * The factory methods for each CC.
  */
 extern struct st_quicly_init_cc_t quicly_cc_reno_init, quicly_cc_cubic_init, quicly_cc_cubic_legacy_init, quicly_cc_pico_init,
-    quicly_cc_cuback_init;
+    quicly_cc_cuback_init, quicly_cc_bbr_init;
 
 /**
  * A null-terminated list of all CC types.

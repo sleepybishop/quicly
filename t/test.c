@@ -3931,6 +3931,7 @@ static void test_lossy_isolated(void)
 }
 
 #include "multipath.h"
+#include "bbr-native.h"
 
 int main(int argc, char **argv)
 {
@@ -4081,6 +4082,17 @@ int main(int argc, char **argv)
     subtest("multipath-custom-recovery", test_multipath_custom_recovery);
     subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
     subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
+    subtest("multipath-requested-probe", test_multipath_requested_probe);
+    subtest("requested-probe-before-application-keys", test_requested_probe_before_application_keys);
+    subtest("bbr", test_bbr);
+    subtest("bbr-native-accounting", test_bbr_native);
+    subtest("bbr-switch-clock", test_bbr_switch_clock);
+    subtest("bbr-congestion-and-undo", test_bbr_congestion_and_undo);
+    subtest("bbr-persistent-congestion", test_bbr_persistent_congestion);
+    subtest("bbr-idle-restart", test_bbr_idle_restart);
+    subtest("bbr-blackout", test_bbr_blackout);
+    subtest("bbr-configuration", test_bbr_configuration);
+    subtest("bbr-log-trace", test_bbr_log_trace);
 
     subtest("stats-foreach", test_stats_foreach);
 

@@ -65,6 +65,7 @@ const quicly_context_t quicly_spec_context = {
                 {
                     .init_cc = &quicly_default_init_cc,
                     .initcwnd_packets = DEFAULT_INITCWND_PACKETS,
+                    .bbr_probe_rtt_interval_ms = QUICLY_BBR_DEFAULT_PROBE_RTT_INTERVAL_MS,
                     .normalize_mtu = 1,
                 },
             .pacing_multiplier = QUICLY_DEFAULT_PACING_MULTIPLIER,
@@ -106,6 +107,7 @@ const quicly_context_t quicly_performant_context = {
                 {
                     .init_cc = &quicly_default_init_cc,
                     .initcwnd_packets = DEFAULT_INITCWND_PACKETS,
+                    .bbr_probe_rtt_interval_ms = QUICLY_BBR_DEFAULT_PROBE_RTT_INTERVAL_MS,
                     .normalize_mtu = 1,
                 },
             .pacing_multiplier = QUICLY_DEFAULT_PACING_MULTIPLIER,
