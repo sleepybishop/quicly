@@ -141,11 +141,40 @@ typedef struct st_quicly_path_scheduler_t {
     int (*is_path_eligible)(struct st_quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
     /**
      * optional stream-data policy for an available path; when NULL, uses built-in primary/backup/PTO preference.
+     * must be non-mutating and must not modify connection or path state.
      */
     int (*can_send_data)(struct st_quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
 } quicly_path_scheduler_t;
 
 extern quicly_path_scheduler_t quicly_default_path_scheduler;
+
+typedef struct st_quicly_datagram_packetized_t {
+    uint64_t token;
+    size_t packet_index;
+    size_t first_byte_at;
+    size_t payload_from;
+    size_t payload_offset;
+    size_t payload_len;
+    size_t packet_len;
+    uint8_t has_stream_frames : 1;
+    uint8_t has_other_datagram_frames : 1;
+} quicly_datagram_packetized_t;
+
+/* optional pull-based datagram provider and packetization commit observer */
+typedef struct st_quicly_datagram_scheduler_t {
+    int (*can_send)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, size_t max_payload_size);
+    int (*peek)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, size_t max_payload_size,
+                size_t *out_payload_len, uint64_t *out_token, int *out_isolate_packet);
+    int (*write)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token, uint8_t *dst,
+                 size_t payload_len);
+    void (*commit)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                   const quicly_datagram_packetized_t *records, size_t num_records);
+    void (*abandon)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                    const quicly_datagram_packetized_t *records, size_t num_records);
+    size_t (*count_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
+    /* discards provider state for path_index, or all paths on connection teardown when path_index == SIZE_MAX */
+    void (*discard_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
+} quicly_datagram_scheduler_t;
 
 /**
  * called when stream is being open. Application is expected to create it's corresponding state and tie it to stream->data.
@@ -459,6 +488,8 @@ struct st_quicly_context_t {
      * callbacks for scheduling multipath datagrams
      */
     quicly_path_scheduler_t *path_scheduler;
+    /* optional pull provider for application datagrams */
+    quicly_datagram_scheduler_t *datagram_scheduler;
     /**
      * callback for receiving datagram frame
      */
@@ -584,10 +615,7 @@ struct st_quicly_context_t {
      * maximum number of DATAGRAM frame payloads that can be queued per path (0 uses default)
      */
     size_t max_datagram_frame_payloads;
-    /**
-     * when non-zero, allows `quicly_send` to emit multiple variable-sized UDP datagrams in a single call instead of padding
-     * non-terminal datagrams to full path MTU for GSO
-     */
+    /* allow variable-sized UDP datagrams in a single quicly_send batch instead of padding non-terminal packets for GSO */
     uint8_t allow_variable_datagram_sizes : 1;
 };
 
@@ -1569,13 +1597,7 @@ quicly_error_t quicly_send_stream(quicly_stream_t *stream, quicly_send_context_t
  * checks if a specific path is available for sending; called by path scheduler
  */
 int quicly_is_path_available(quicly_conn_t *conn, size_t path_index);
-/**
- * Requests one ACK-eliciting liveness probe on a validated, usable path with
- * 0-RTT or 1-RTT sending keys available.
- * Repeated requests coalesce until sent. Normal congestion, pacing, physical
- * eligibility and amplification limits apply. Does not probe suspect paths
- * faster than their native PTO recovery. Returns zero on success, -1 if invalid.
- */
+/* request one ACK-eliciting liveness probe on a validated path with 0-RTT or 1-RTT keys; returns 0 or -1 */
 int quicly_request_path_probe(quicly_conn_t *conn, size_t path_index);
 /**
  * returns whether the stream scheduler has data sendable under connection flow control and current application keys.
@@ -1685,8 +1707,9 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
                                            const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by);
 /**
  * Decodes the Transport Parameters.
- * For the four optional output parameters (`original_dcid`, `initial_scid`, `retry_scid`, `stateless_reset_token`), this function
- * returns an error if NULL were supplied as the arguments and the corresponding Transport Parameters were received.
+ * For the four optional output parameters (`original_dcid`, `initial_scid`, `retry_scid`, `stateless_reset_token`), the caller MUST
+ * supply non-NULL arguments for, and only for, the Transport Parameters the peer is permitted to send; this function returns an
+ * error if NULL were supplied as the arguments and the corresponding Transport Parameters were received.
  * If corresponding Transport Parameters were not found for any of the non-null connection ID slots, an error is returned.
  * Stateless reset is an optional feature of QUIC, and therefore no error is returned when the vector for storing the token is
  * provided and the corresponding Transport Parameter is missing. In that case, the provided vector remains unmodified. The caller
@@ -1831,18 +1854,13 @@ void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, pt
  * returns whether any path has queued DATAGRAM frames
  */
 int quicly_has_datagram_frames(quicly_conn_t *conn);
-/**
- * additional per-connection UDP ceiling for packets and probes; zero clears it; nonzero sizes must be at least
- * QUICLY_MIN_CLIENT_INITIAL_SIZE; context and peer limits continue to apply; returns 0 on success, -1 on invalid argument
- */
-int quicly_set_max_udp_payload_size(quicly_conn_t *conn, uint16_t max_size);
-/**
- * returns the current path/peer framing limit for one DATAGRAM payload, or zero if unavailable
- */
+/* returns the current path/peer framing limit for one DATAGRAM payload, or zero if unavailable */
 size_t quicly_get_datagram_payload_limit(quicly_conn_t *conn, size_t path_index);
-/**
- * discards locally queued DATAGRAM frames on the specified path before send
- */
+/* returns the path/peer framing ceiling for one DATAGRAM payload independent of queue occupancy */
+size_t quicly_get_datagram_frame_mtu(quicly_conn_t *conn, size_t path_index);
+/* notifies CC and ratemeter when an external datagram pull provider changes queue state */
+void quicly_datagram_scheduler_notify(quicly_conn_t *conn, size_t path_index);
+/* discards locally queued DATAGRAM frames on the specified path before send */
 void quicly_discard_datagram_frames(quicly_conn_t *conn, size_t path_index);
 #define QUICLY_MAX_FLEXICAST_ACK_BINDINGS 64
 #define QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES 4096
@@ -1877,6 +1895,11 @@ quicly_error_t quicly_flexicast_send_path_ack(quicly_conn_t *conn, const quicly_
  */
 quicly_error_t quicly_flexicast_handle_receive_error(quicly_conn_t *conn, int result);
 #endif
+/**
+ * additional per-connection UDP ceiling for packets and probes; zero clears it; nonzero sizes must be at least
+ * QUICLY_MIN_CLIENT_INITIAL_SIZE; context and peer limits continue to apply; returns 0 on success, -1 on invalid argument
+ */
+int quicly_set_max_udp_payload_size(quicly_conn_t *conn, uint16_t max_size);
 /**
  * Sets CC to the specified type. Returns a boolean indicating if the operation was successful.
  */

@@ -31,7 +31,7 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/maxsender.h"
 #include "quicly/sendstate.h"
-#include "quicly/cc-bbr-sampler.h"
+#include "quicly/cc-bbr.h"
 
 typedef struct st_quicly_sent_t quicly_sent_t;
 typedef struct st_quicly_sentmap_t quicly_sentmap_t;

@@ -1062,12 +1062,11 @@ static void pico_init_pico_state(quicly_cc_t *cc)
     }
 }
 
-static void pico_reset(quicly_cc_t *cc, quicly_cc_type_t *type, uint32_t initcwnd, const quicly_cc_conf_t *conf, quicly_conn_t *conn)
+static void pico_reset(quicly_cc_t *cc, quicly_cc_type_t *type, uint32_t initcwnd, const quicly_cc_conf_t *conf)
 {
     *cc = (quicly_cc_t){
         .type = type,
         .conf = conf,
-        .conn = conn,
         .cwnd = initcwnd,
         .cwnd_initial = initcwnd,
         .cwnd_maximum = initcwnd,
@@ -1088,7 +1087,7 @@ static int switch_to(quicly_cc_t *cc, quicly_cc_type_t *type)
     if (cc->type == type) {
         return 1; /* nothing to do */
     } else if (cc->type == &quicly_cc_type_bbr) {
-        pico_reset(cc, type, cc->cwnd_initial, cc->conf, cc->conn);
+        pico_reset(cc, type, cc->cwnd_initial, cc->conf);
         return 1;
     } else if (cc->type == &quicly_cc_type_reno && (type != &quicly_cc_type_cubic || cc->cwnd_exiting_slow_start == 0)) {
         cc->type = type;
@@ -1101,7 +1100,7 @@ static int switch_to(quicly_cc_t *cc, quicly_cc_type_t *type)
             cc->type = type;
             pico_init_pico_state(cc);
         } else {
-            pico_reset(cc, type, cc->cwnd_initial, cc->conf, cc->conn);
+            pico_reset(cc, type, cc->cwnd_initial, cc->conf);
         }
         return 1;
     }
@@ -1137,7 +1136,7 @@ static void cubic_update_cc_limited(quicly_cc_t *cc, int cc_limited, int64_t now
 static void init_with_type(quicly_cc_t *cc, quicly_cc_type_t *type, const quicly_cc_conf_t *conf, uint16_t max_udp_payload_size,
                            int64_t now)
 {
-    pico_reset(cc, type, quicly_cc_calc_initial_cwnd(conf->initcwnd_packets, max_udp_payload_size), conf, NULL);
+    pico_reset(cc, type, quicly_cc_calc_initial_cwnd(conf->initcwnd_packets, max_udp_payload_size), conf);
     if (conf->rapid_start)
         quicly_cc_init_rapid_start(&cc->rapid_start, now);
 }

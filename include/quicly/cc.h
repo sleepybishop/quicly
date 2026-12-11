@@ -39,6 +39,7 @@ extern "C" {
 #include "quicly/cc-bbr.h"
 
 #define QUICLY_MIN_CWND 2
+#define QUICLY_BBR_DEFAULT_PROBE_RTT_INTERVAL_MS 5000
 /**
  * Reference maximum UDP payload size used for packet-size-neutral congestion control. This is the midpoint of the maximum UDP
  * payload sizes of IPv4 and IPv6 packets carried at an IP MTU of 1500 bytes.
@@ -96,6 +97,9 @@ typedef struct st_quicly_cc_conf_t {
      * if CC growth should be normalized to the reference packet size rather than the path's maximum UDP payload size
      */
     uint8_t normalize_mtu : 1;
+    /* BBR probe_rtt interval in ms (0 = disable periodic probe_rtt);
+     * above 5000 ms, BBR scales min_rtt's filter window to 2x this interval */
+    uint32_t bbr_probe_rtt_interval_ms;
 } quicly_cc_conf_t;
 
 enum en_quicly_cc_rapid_start_state_t {
@@ -271,8 +275,6 @@ typedef struct st_quicly_cc_ecn_counts_t {
 } quicly_cc_ecn_counts_t;
 
 typedef struct st_quicly_cc_t {
-    /* back-pointer to connection */
-    struct st_quicly_conn_t *conn;
     /**
      * Congestion controller type.
      */
