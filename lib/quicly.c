@@ -6778,6 +6778,8 @@ static void on_persistent_congestion(quicly_loss_t *loss)
     quicly_path_space_t *ps = recovery->path_space;
     quicly_conn_t *conn = ps->conn;
 
+    if (ps->recovery->cc.type->cc_on_persistent_congestion == NULL)
+        return;
     ps->recovery->cc.type->cc_on_persistent_congestion(&ps->recovery->cc, loss, conn->stash.now,
                                                        ps->recovery->max_udp_payload_size);
     QUICLY_PROBE(QUICTRACE_CC_LOST, conn, conn->stash.now, &ps->recovery->loss.rtt, ps->recovery->cc.cwnd,

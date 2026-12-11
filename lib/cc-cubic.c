@@ -224,7 +224,13 @@ static void cubic_init(quicly_init_cc_t *self, quicly_cc_t *cc, const quicly_cc_
     cubic_reset(cc, quicly_cc_calc_initial_cwnd(conf->initcwnd_packets, max_udp_payload_size), conf);
 }
 
-quicly_cc_type_t quicly_cc_type_cubic_legacy = {
-    "cubic-legacy", &quicly_cc_cubic_legacy_init, cubic_on_acked, cubic_on_lost, cubic_on_persistent_congestion, cubic_on_sent, cubic_on_switch,
-    NULL,           quicly_cc_jumpstart_enter};
+quicly_cc_type_t quicly_cc_type_cubic_legacy = {"cubic-legacy",
+                                                &quicly_cc_cubic_legacy_init,
+                                                cubic_on_acked,
+                                                cubic_on_lost,
+                                                cubic_on_sent,
+                                                cubic_on_switch,
+                                                NULL,
+                                                quicly_cc_jumpstart_enter,
+                                                .cc_on_persistent_congestion = cubic_on_persistent_congestion};
 quicly_init_cc_t quicly_cc_cubic_legacy_init = {cubic_init};

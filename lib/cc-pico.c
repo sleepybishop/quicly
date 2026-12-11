@@ -1166,45 +1166,45 @@ quicly_cc_type_t quicly_cc_type_pico = {"pico",
                                         &quicly_cc_pico_init,
                                         pico_on_acked,
                                         pico_on_lost,
-                                        pico_on_persistent_congestion,
                                         pico_on_sent,
                                         pico_on_switch,
                                         pico_on_late_ack,
-                                        quicly_cc_jumpstart_enter};
+                                        quicly_cc_jumpstart_enter,
+                                        .cc_on_persistent_congestion = pico_on_persistent_congestion};
 quicly_init_cc_t quicly_cc_pico_init = {pico_init};
 
 quicly_cc_type_t quicly_cc_type_reno = {"reno",
                                         &quicly_cc_reno_init,
                                         pico_on_acked,
                                         pico_on_lost,
-                                        pico_on_persistent_congestion,
                                         pico_on_sent,
                                         reno_on_switch,
                                         pico_on_late_ack,
-                                        quicly_cc_jumpstart_enter};
+                                        quicly_cc_jumpstart_enter,
+                                        .cc_on_persistent_congestion = pico_on_persistent_congestion};
 quicly_init_cc_t quicly_cc_reno_init = {reno_init};
 
 quicly_cc_type_t quicly_cc_type_cubic = {"cubic",
                                          &quicly_cc_cubic_init,
                                          pico_on_acked,
                                          pico_on_lost,
-                                         pico_on_persistent_congestion,
                                          pico_on_sent,
                                          cubic_on_switch,
                                          pico_on_late_ack,
                                          quicly_cc_jumpstart_enter,
-                                         cubic_update_cc_limited};
+                                         cubic_update_cc_limited,
+                                         .cc_on_persistent_congestion = pico_on_persistent_congestion};
 quicly_init_cc_t quicly_cc_cubic_init = {cubic_init};
 
 quicly_cc_type_t quicly_cc_type_cuback = {"cuback",
                                           &quicly_cc_cuback_init,
                                           pico_on_acked,
                                           pico_on_lost,
-                                          pico_on_persistent_congestion,
                                           pico_on_sent,
                                           cuback_on_switch,
                                           pico_on_late_ack,
-                                          quicly_cc_jumpstart_enter};
+                                          quicly_cc_jumpstart_enter,
+                                          .cc_on_persistent_congestion = pico_on_persistent_congestion};
 quicly_init_cc_t quicly_cc_cuback_init = {cuback_init};
 
 quicly_cc_type_t *quicly_cc_all_types[] = {&quicly_cc_type_reno, &quicly_cc_type_cubic,  &quicly_cc_type_cubic_legacy,
