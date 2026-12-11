@@ -5850,11 +5850,14 @@ static void test_version_negotiation_restart(int reset_streams)
     int64_t saved_now = quic_now;
 
     ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    ctx.egress[0].max_udp_payload_size = QUICLY_MIN_CLIENT_INITIAL_SIZE;
     ctx.initial_version = 0x0a0a0a0a;
     ctx.transport_params.max_idle_timeout = 1000;
     ctx.transport_params.max_streams_uni = 1;
     ok(quicly_connect(&client, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                       NULL) == 0);
+    uint32_t initial_cwnd = client->path_spaces[0]->recovery->cc.cwnd;
+    ok(initial_cwnd == quicly_cc_calc_initial_cwnd(ctx.egress[0].cc.initcwnd_packets, ctx.egress[0].max_udp_payload_size));
     if (reset_streams) {
         /* Cancel both kinds of stream before hearing from the server, including a stream with a previously declared final size. */
         for (int uni = 0; uni != 2; ++uni) {
@@ -5885,7 +5888,7 @@ static void test_version_negotiation_restart(int reset_streams)
     ok(quicly_decode_packet(&ctx, decoded, buf, len, &off) == len);
     ok(quicly_receive(client, NULL, &fake_address.sa, decoded) == 0);
     ok(client->super.version == QUICLY_PROTOCOL_VERSION_1);
-    uint32_t restarted_cwnd = client->path_spaces[0]->recovery->cc.cwnd;
+    ok(client->path_spaces[0]->recovery->cc.cwnd == initial_cwnd);
 
     /* The replacement Initial must rearm the timer, and the old deadline must no longer close the connection. */
     count = PTLS_ELEMENTSOF(datagrams);
@@ -5905,7 +5908,7 @@ static void test_version_negotiation_restart(int reset_streams)
     /* Finish the replacement handshake and deliver the pending resets under the new server's limits. */
     transmit(server, client);
     ok(quicly_connection_is_ready(client));
-    ok(client->path_spaces[0]->recovery->cc.cwnd == restarted_cwnd);
+    ok(client->path_spaces[0]->recovery->cc.cwnd == initial_cwnd);
     transmit(client, server);
     ok(ptls_handshake_is_complete(quicly_get_tls(server)));
     if (reset_streams) {
@@ -6063,14 +6066,15 @@ static void test_version_negotiation(void)
     vn_conn->path_spaces[0]->recovery->loss.rtt.smoothed = 1;
     vn_conn->path_spaces[0]->recovery->cc.cwnd = 1;
     vn_conn->path_spaces[0]->recovery->packet_number = 7;
+    ok(quicly_set_max_udp_payload_size(vn_conn, QUICLY_MIN_CLIENT_INITIAL_SIZE) == 0);
     ok(handle_version_negotiation_packet(vn_conn, &vn_packet) == 0);
     ok(vn_conn->version_negotiation.received);
     ok(vn_conn->super.version == QUICLY_PROTOCOL_VERSION_DRAFT29);
     ok(vn_conn->created_at == vn_conn->stash.now);
     ok(vn_conn->version_negotiation.handshake_packets_sent_at_start == quic_ctx.max_initial_handshake_packets);
     ok(vn_conn->path_spaces[0]->recovery->loss.rtt.smoothed == get_egress_context(vn_conn)->loss.default_initial_rtt);
-    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd == quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets,
-                                                              vn_conn->super.ctx->transport_params.max_udp_payload_size));
+    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd ==
+       quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets, QUICLY_MIN_CLIENT_INITIAL_SIZE));
     ok(vn_conn->path_spaces[0]->recovery->loss.alarm_at == INT64_MAX);
     ok(vn_conn->path_spaces[0]->recovery->packet_number == 0);
     ok(vn_conn->egress.max_data.permitted == 0);
@@ -6245,6 +6249,7 @@ static void test_egress_udp_ceiling(void)
         test_setup_connected_peers(&client, &server);
         quicly_path_space_t *ps = client->path_spaces[0];
         ok(ps->recovery->max_udp_payload_size == 1300);
+        ok(ps->recovery->cc.cwnd_initial == quicly_cc_calc_initial_cwnd(quic_ctx.egress[0].cc.initcwnd_packets, 1300));
         ok(server->path_spaces[0]->recovery->max_udp_payload_size == 1300);
         ok(ps->recovery->pmtud.upper_bound == 1300);
         ok(quicly_set_max_udp_payload_size(client, 1199) == -1);

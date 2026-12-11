@@ -3447,6 +3447,16 @@ static void reset_pmtud_search(quicly_conn_t *conn, quicly_path_space_t *ps, uin
     ps->recovery->max_udp_payload_size = base_mtu;
 }
 
+static void init_congestion_control(quicly_conn_t *conn, quicly_path_recovery_t *recovery, size_t path_index)
+{
+    uint16_t mtu = path_index == 0 ? conn->super.ctx->transport_params.max_udp_payload_size : recovery->max_udp_payload_size;
+    uint16_t max_allowed = max_udp_payload_size_allowed_by_peer(conn);
+    if (mtu > max_allowed)
+        mtu = max_allowed;
+    quicly_cc_conf_t *conf = &get_egress_context(conn)->cc;
+    conf->init_cc->cb(conf->init_cc, &recovery->cc, conf, mtu, conn->stash.now);
+}
+
 static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_space_t *ps, size_t path_index)
 {
     if (ps->recovery != NULL)
@@ -3503,13 +3513,7 @@ static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_sp
     recovery->pmtud.lower_bound = recovery->max_udp_payload_size;
     recovery->pmtud.upper_bound = max_allowed;
     recovery->pmtud.probe_pn = UINT64_MAX;
-    uint16_t cc_mtu = path_index == 0 ? conn->super.ctx->transport_params.max_udp_payload_size : recovery->max_udp_payload_size;
-    if (cc_mtu > conn->super.remote.transport_params.max_udp_payload_size)
-        cc_mtu = conn->super.remote.transport_params.max_udp_payload_size;
-    if (get_egress_context(conn)->max_udp_payload_size != 0 && cc_mtu > get_egress_context(conn)->max_udp_payload_size)
-        cc_mtu = get_egress_context(conn)->max_udp_payload_size;
-    get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &recovery->cc, &get_egress_context(conn)->cc,
-                                             cc_mtu, conn->stash.now);
+    init_congestion_control(conn, recovery, path_index);
     if (path_index > 0 && conn->path_spaces[0] != NULL && recovery->cc.type != conn->path_spaces[0]->recovery->cc.type &&
         !conn->path_spaces[0]->recovery->cc.type->cc_switch(&recovery->cc)) {
         quicly_loss_dispose(&recovery->loss);
@@ -11937,9 +11941,7 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
     quicly_loss_init(&recovery->loss, &get_egress_context(conn)->loss,
                      get_egress_context(conn)->loss.default_initial_rtt,
                      &conn->super.remote.transport_params.max_ack_delay, &conn->super.remote.transport_params.ack_delay_exponent);
-    get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &recovery->cc,
-                                             &get_egress_context(conn)->cc,
-                                             conn->super.ctx->transport_params.max_udp_payload_size, conn->stash.now);
+    init_congestion_control(conn, recovery, 0);
     recovery->loss.before_expire = before_sentmap_expire;
     configure_bbr_path(ps);
     if (recovery->pacer != NULL)
