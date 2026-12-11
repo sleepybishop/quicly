@@ -4011,6 +4011,8 @@ int main(int argc, char **argv)
     subtest("cid", test_cid);
     subtest("rotate-local-cids", test_rotate_local_cids);
     subtest("simple", test_simple);
+    subtest("datagram-queue", test_datagram_queue);
+    subtest("datagram-congestion", test_datagram_congestion);
     subtest("stream-concurrency", test_stream_concurrency);
     subtest("lossy", test_lossy_isolated);
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
