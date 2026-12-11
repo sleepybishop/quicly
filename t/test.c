@@ -3844,6 +3844,7 @@ static void test_version_negotiation_restart(int reset_streams)
     ctx.transport_params.max_streams_uni = 1;
     ok(quicly_connect(&client, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                       NULL) == 0);
+    uint32_t initial_cwnd = client->egress.cc.cwnd;
     if (reset_streams) {
         /* Cancel both kinds of stream before hearing from the server, including a stream with a previously declared final size. */
         for (int uni = 0; uni != 2; ++uni) {
@@ -3874,7 +3875,7 @@ static void test_version_negotiation_restart(int reset_streams)
     ok(quicly_decode_packet(&ctx, decoded, buf, len, &off) == len);
     ok(quicly_receive(client, NULL, &fake_address.sa, decoded) == 0);
     ok(client->super.version == QUICLY_PROTOCOL_VERSION_1);
-    uint32_t restarted_cwnd = client->egress.cc.cwnd;
+    ok(client->egress.cc.cwnd == initial_cwnd);
 
     /* The replacement Initial must rearm the timer, and the old deadline must no longer close the connection. */
     count = PTLS_ELEMENTSOF(datagrams);
@@ -3894,7 +3895,7 @@ static void test_version_negotiation_restart(int reset_streams)
     /* Finish the replacement handshake and deliver the pending resets under the new server's limits. */
     transmit(server, client);
     ok(quicly_connection_is_ready(client));
-    ok(client->egress.cc.cwnd == restarted_cwnd);
+    ok(client->egress.cc.cwnd == initial_cwnd);
     transmit(client, server);
     ok(ptls_handshake_is_complete(quicly_get_tls(server)));
     if (reset_streams) {

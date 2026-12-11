@@ -840,6 +840,13 @@ static struct st_quicly_context_egress_t *get_egress_context(quicly_conn_t *conn
     return &conn->super.ctx->egress[conn->egress.alt_ctx];
 }
 
+static void init_congestion_control(quicly_conn_t *conn)
+{
+    const quicly_cc_conf_t *conf = &get_egress_context(conn)->cc;
+    conf->init_cc->cb(conf->init_cc, &conn->egress.cc, conf, conn->super.ctx->transport_params.max_udp_payload_size,
+                      conn->stash.now);
+}
+
 static int is_l4s(quicly_conn_t *conn)
 {
     return get_egress_context(conn)->ecn == QUICLY_ECN_MODE_L4S;
@@ -3126,8 +3133,7 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     conn->egress.ack_frequency.update_at = INT64_MAX;
     conn->egress.send_ack_at = INT64_MAX;
     conn->egress.send_probe_at = INT64_MAX;
-    get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &conn->egress.cc, &get_egress_context(conn)->cc,
-                                             ctx->transport_params.max_udp_payload_size, conn->stash.now);
+    init_congestion_control(conn);
     if (pacer != NULL) {
         conn->egress.pacer = pacer;
         quicly_pacer_reset(conn->egress.pacer);
@@ -7413,9 +7419,7 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
     quicly_loss_init(&conn->egress.loss, &get_egress_context(conn)->loss,
                      get_egress_context(conn)->loss.default_initial_rtt,
                      &conn->super.remote.transport_params.max_ack_delay, &conn->super.remote.transport_params.ack_delay_exponent);
-    get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &conn->egress.cc,
-                                             &get_egress_context(conn)->cc,
-                                             conn->super.ctx->transport_params.max_udp_payload_size, conn->stash.now);
+    init_congestion_control(conn);
     if (conn->egress.pacer != NULL)
         quicly_pacer_reset(conn->egress.pacer);
     memset(conn->egress.ecn.counts, 0, sizeof(conn->egress.ecn.counts));
