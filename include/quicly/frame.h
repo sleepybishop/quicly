@@ -74,6 +74,10 @@ extern "C" {
 #define QUICLY_FRAME_TYPE_MAX_PATH_ID 0x3e7a
 #define QUICLY_FRAME_TYPE_PATHS_BLOCKED 0x3e7b
 #define QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED 0x3e7c
+#define QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS 0x03178307
+#define QUICLY_FRAME_TYPE_ACK_RECEIVE_TIMESTAMPS_ECN 0x03178308
+#define QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS 0x03178309
+#define QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN 0x0317830a
 
 #define QUICLY_FRAME_TYPE_STREAM_BITS 0x7
 #define QUICLY_FRAME_TYPE_STREAM_BIT_OFF 0x4
@@ -92,6 +96,9 @@ extern "C" {
 #define QUICLY_ACK_MAX_GAPS 256
 #define QUICLY_ACK_FRAME_CAPACITY (1 + 8 + 8 + 1)
 #define QUICLY_PATH_ACK_FRAME_CAPACITY (1 + 8 + 8 + 8 + 1)
+#define QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY (4 + 8 + 8 + 1 + 1)
+#define QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY (4 + 8 + 8 + 8 + 1 + 1)
+#define QUICLY_MAX_RECEIVE_TIMESTAMPS 64
 #define QUICLY_PATH_CHALLENGE_FRAME_CAPACITY (1 + 8)
 #define QUICLY_STREAM_FRAME_CAPACITY (1 + 8 + 8 + 1)
 #define QUICLY_ACK_FREQUENCY_FRAME_CAPACITY (2 + 8 + 8 + 8 + 8)
@@ -328,9 +335,23 @@ typedef struct st_quicly_stop_sending_frame_t {
 
 static quicly_error_t quicly_decode_stop_sending_frame(const uint8_t **src, const uint8_t *end, quicly_stop_sending_frame_t *frame);
 
+typedef struct st_quicly_receive_timestamp_t {
+    uint64_t packet_number;
+    uint64_t timestamp;
+} quicly_receive_timestamp_t;
+
 uint8_t *quicly_encode_ack_frame(uint8_t *dst, uint8_t *dst_end, quicly_ranges_t *ranges, uint64_t *ecn_counts, uint64_t ack_delay);
 uint8_t *quicly_encode_path_ack_frame(uint8_t *dst, uint8_t *dst_end, uint64_t path_id, quicly_ranges_t *ranges,
                                       uint64_t *ecn_counts, uint64_t ack_delay);
+/* encodes an ACK_RECEIVE_TIMESTAMPS or PATH_ACK_RECEIVE_TIMESTAMPS frame from chronological timestamps (in microseconds relative
+ * to basis) */
+uint8_t *quicly_encode_ack_receive_timestamps_frame(uint8_t *dst, uint8_t *dst_end, quicly_ranges_t *ranges, uint64_t *ecn_counts,
+                                                    uint64_t ack_delay, const quicly_receive_timestamp_t *timestamps,
+                                                    size_t num_timestamps, uint64_t max_timestamps, uint8_t timestamps_exponent);
+uint8_t *quicly_encode_path_ack_receive_timestamps_frame(uint8_t *dst, uint8_t *dst_end, uint64_t path_id, quicly_ranges_t *ranges,
+                                                         uint64_t *ecn_counts, uint64_t ack_delay,
+                                                         const quicly_receive_timestamp_t *timestamps, size_t num_timestamps,
+                                                         uint64_t max_timestamps, uint8_t timestamps_exponent);
 
 typedef struct st_quicly_ack_frame_t {
     uint64_t largest_acknowledged;
@@ -340,11 +361,22 @@ typedef struct st_quicly_ack_frame_t {
     uint64_t ack_block_lengths[QUICLY_ACK_MAX_GAPS + 1];
     uint64_t gaps[QUICLY_ACK_MAX_GAPS];
     uint64_t ecn_counts[3];
+    size_t num_receive_timestamps;
+    uint64_t total_receive_timestamps;
+    quicly_receive_timestamp_t receive_timestamps[QUICLY_MAX_RECEIVE_TIMESTAMPS];
+    ptls_iovec_t receive_timestamps_encoded;
 } quicly_ack_frame_t;
 
 quicly_error_t quicly_decode_ack_frame(const uint8_t **src, const uint8_t *end, quicly_ack_frame_t *frame, int is_ack_ecn);
 quicly_error_t quicly_decode_path_ack_frame(const uint8_t **src, const uint8_t *end, uint64_t *path_id, quicly_ack_frame_t *frame,
                                             int is_ack_ecn);
+quicly_error_t quicly_decode_ack_receive_timestamps_frame(const uint8_t **src, const uint8_t *end, quicly_ack_frame_t *frame,
+                                                          int is_ack_ecn, uint64_t max_receive_timestamps_per_ack,
+                                                          uint8_t receive_timestamps_exponent);
+quicly_error_t quicly_decode_path_ack_receive_timestamps_frame(const uint8_t **src, const uint8_t *end, uint64_t *path_id,
+                                                               quicly_ack_frame_t *frame, int is_ack_ecn,
+                                                               uint64_t max_receive_timestamps_per_ack,
+                                                               uint8_t receive_timestamps_exponent);
 
 static size_t quicly_new_token_frame_capacity(ptls_iovec_t token);
 static uint8_t *quicly_encode_new_token_frame(uint8_t *dst, ptls_iovec_t token);

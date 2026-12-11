@@ -167,7 +167,9 @@ static void dump_stats(FILE *fp, quicly_conn_t *conn)
             ", delivery-rate: %" PRIu64 ", cwnd: %" PRIu32 ", cwnd-exiting-slow-start: %" PRIu32 ", slow-start-exit-at: %" PRId64
             ", jumpstart-cwnd: %" PRIu32 ", jumpstart-exit: %" PRIu32 ", jumpstart-prev-rate: %" PRIu64
             ", jumpstart-prev-rtt: %" PRIu32 ", token-sent-rate: %" PRIu64 ", token-sent-rtt: %" PRIu32
-            ", ack-frequency-frames-sent: %" PRIu64 ", ack-frequency-frames-received: %" PRIu64 "\n",
+            ", ack-frequency-frames-sent: %" PRIu64 ", ack-frequency-frames-received: %" PRIu64
+            ", ack-receive-timestamps-frames-sent: %" PRIu64 ", ack-receive-timestamps-frames-received: %" PRIu64
+            ", path-ack-receive-timestamps-frames-sent: %" PRIu64 ", path-ack-receive-timestamps-frames-received: %" PRIu64 "\n",
             stats.num_packets.received, stats.num_packets.initial_received, stats.num_packets.zero_rtt_received,
             stats.num_packets.handshake_received, stats.num_packets.received_ecn_counts[0],
             stats.num_packets.received_ecn_counts[1], stats.num_packets.received_ecn_counts[2], stats.num_packets.decryption_failed,
@@ -179,7 +181,9 @@ static void dump_stats(FILE *fp, quicly_conn_t *conn)
             stats.cc.num_ecn_loss_episodes, stats.cc.num_prague_reductions, stats.delivery_rate.smoothed, stats.cc.cwnd,
             stats.cc.cwnd_exiting_slow_start, stats.cc.exit_slow_start_at, stats.jumpstart.cwnd, stats.cc.cwnd_exiting_jumpstart,
             stats.jumpstart.prev_rate, stats.jumpstart.prev_rtt, stats.token_sent.rate, stats.token_sent.rtt,
-            stats.num_frames_sent.ack_frequency, stats.num_frames_received.ack_frequency);
+            stats.num_frames_sent.ack_frequency, stats.num_frames_received.ack_frequency,
+            stats.num_frames_sent.ack_receive_timestamps, stats.num_frames_received.ack_receive_timestamps,
+            stats.num_frames_sent.path_ack_receive_timestamps, stats.num_frames_received.path_ack_receive_timestamps);
 }
 
 static int validate_path(const char *path)
@@ -1205,7 +1209,11 @@ int save_session(const quicly_transport_parameters_t *transport_params)
     ptls_buffer_push_block(&buf, 2, { ptls_buffer_pushv(&buf, session_info.address_token.base, session_info.address_token.len); });
     ptls_buffer_push_block(&buf, 2, { ptls_buffer_pushv(&buf, session_info.tls_ticket.base, session_info.tls_ticket.len); });
     ptls_buffer_push_block(&buf, 2, {
-        if ((ret = quicly_encode_transport_parameter_list(&buf, transport_params, NULL, NULL, NULL, NULL, 0)) != 0)
+        /* receive timestamps support must be advertised on each connection */
+        quicly_transport_parameters_t remembered = *transport_params;
+        remembered.max_receive_timestamps_per_ack = 0;
+        remembered.receive_timestamps_exponent = 0;
+        if ((ret = quicly_encode_transport_parameter_list(&buf, &remembered, NULL, NULL, NULL, NULL, 0)) != 0)
             goto Exit;
     });
 
@@ -1370,6 +1378,9 @@ static void usage(const char *cmd)
            "  --reliable-reset          advertise the reset_stream_at transport parameter;\n"
            "                            when acting as a server, responses are then ended\n"
            "                            by a reliable reset covering the whole body, not FIN\n"
+           "  --receive-timestamps <max>[:<exp>]\n"
+           "                            advertise support for ACK_RECEIVE_TIMESTAMPS with up\n"
+           "                            to <max> timestamps per ACK and optional exponent\n"
            "  -S [num-speculative-ptos] number of speculative PTOs\n"
            "  -s session-file           file to load / store the session ticket\n"
            "  --sockfd fd               specifies the UDP socket to be used\n"
@@ -1706,6 +1717,7 @@ int main(int argc, char **argv)
                                              {"jumpstart-default", required_argument, NULL, 0},
                                              {"jumpstart-max", required_argument, NULL, 0},
                                              {"reliable-reset", no_argument, NULL, 0},
+                                             {"receive-timestamps", required_argument, NULL, 0},
                                              {"max-crypto-bytes", required_argument, NULL, 0},
                                              {"no-normalize-cc-mtu", no_argument, NULL, 0},
                                              {"rapid-start", no_argument, NULL, 0},
@@ -1748,6 +1760,47 @@ int main(int argc, char **argv)
                 }
             } else if (strcmp(longopts[opt_index].name, "reliable-reset") == 0) {
                 ctx.transport_params.reset_stream_at = 1;
+            } else if (strcmp(longopts[opt_index].name, "receive-timestamps") == 0) {
+                char *token, *buf = alloca(strlen(optarg) + 1);
+                uint64_t v = 0;
+                strcpy(buf, optarg);
+                token = strsep(&buf, ":");
+                if (*token == '\0') {
+                    fprintf(stderr, "invalid max_receive_timestamps_per_ack: %s\n", token);
+                    exit(1);
+                }
+                for (const char *p = token; *p != '\0'; ++p) {
+                    if (*p < '0' || *p > '9' || v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) {
+                        fprintf(stderr, "invalid max_receive_timestamps_per_ack: %s\n", token);
+                        exit(1);
+                    }
+                    v = v * 10 + (uint64_t)(*p - '0');
+                }
+                if (v > QUICLY_MAX_RECEIVE_TIMESTAMPS) {
+                    fprintf(stderr, "invalid max_receive_timestamps_per_ack: %s\n", token);
+                    exit(1);
+                }
+                ctx.transport_params.max_receive_timestamps_per_ack = v;
+                ctx.transport_params.receive_timestamps_exponent = 0;
+                if ((token = strsep(&buf, ":")) != NULL) {
+                    v = 0;
+                    if (buf != NULL || *token == '\0') {
+                        fprintf(stderr, "invalid receive_timestamps_exponent: %s\n", optarg);
+                        exit(1);
+                    }
+                    for (const char *p = token; *p != '\0'; ++p) {
+                        if (*p < '0' || *p > '9' || v > (UINT64_MAX - (uint64_t)(*p - '0')) / 10) {
+                            fprintf(stderr, "invalid receive_timestamps_exponent: %s\n", token);
+                            exit(1);
+                        }
+                        v = v * 10 + (uint64_t)(*p - '0');
+                    }
+                    if (v > QUICLY_MAX_RECEIVE_TIMESTAMPS_EXPONENT) {
+                        fprintf(stderr, "invalid receive_timestamps_exponent: %s\n", token);
+                        exit(1);
+                    }
+                    ctx.transport_params.receive_timestamps_exponent = (uint8_t)v;
+                }
             } else if (strcmp(longopts[opt_index].name, "max-crypto-bytes") == 0) {
                 if (sscanf(optarg, "%" SCNu32, &ctx.max_crypto_bytes) != 1) {
                     fprintf(stderr, "failed to parse max-crypto-bytes: %s\n", optarg);
