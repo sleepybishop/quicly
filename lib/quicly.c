@@ -188,7 +188,9 @@ struct st_quicly_application_space_t {
                 ptls_cipher_context_t *zero_rtt, *one_rtt;
             } header_protection;
             ptls_aead_context_t *aead[2]; /* 0-RTT uses aead[1], 1-RTT uses aead[key_phase] */
+            ptls_aead_context_t *next_aead;
             uint8_t secret[PTLS_MAX_DIGEST_SIZE];
+            uint8_t next_secret[PTLS_MAX_DIGEST_SIZE];
             struct {
                 uint64_t prepared;
                 uint64_t decrypted;
@@ -396,6 +398,7 @@ struct st_quicly_conn_t {
     quicly_address_t peer_handshake_address;
     quicly_address_t local_handshake_address;
     quicly_local_cid_alloc_t cid_tag_alloc;
+    uint8_t local_cid_limit;
     uint8_t local_multipath_enabled : 1;
     /**
      * the initial context
@@ -1521,6 +1524,25 @@ void quicly_stream_sync_recvbuf(quicly_stream_t *stream, size_t shift_amount)
         sched_stream_control(stream);
 }
 
+/* calculate the active_connection_id_limit we advertise and enforce locally */
+static size_t local_active_cid_limit(const quicly_context_t *ctx)
+{
+    PTLS_BUILD_ASSERT(QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT >= QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT);
+    PTLS_BUILD_ASSERT(QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT <= UINT8_MAX);
+
+    uint64_t limit = ctx->transport_params.active_connection_id_limit;
+    if (limit == 0 || limit > QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
+        return QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
+    if (limit < QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT)
+        return QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT;
+    return (size_t)limit;
+}
+
+static inline size_t conn_local_active_cid_limit(const quicly_conn_t *conn)
+{
+    return conn->local_cid_limit != 0 ? conn->local_cid_limit : local_active_cid_limit(conn->super.ctx);
+}
+
 /**
  * calculate how many CIDs we provide to the remote peer
  */
@@ -2435,7 +2457,10 @@ static void free_application_space(struct st_quicly_application_space_t **space)
         DISPOSE_INGRESS(header_protection.one_rtt, ptls_cipher_free);
         DISPOSE_INGRESS(aead[0], ptls_aead_free);
         DISPOSE_INGRESS(aead[1], ptls_aead_free);
+        DISPOSE_INGRESS(next_aead, ptls_aead_free);
 #undef DISPOSE_INGRESS
+        ptls_clear_memory((*space)->cipher.ingress.secret, sizeof((*space)->cipher.ingress.secret));
+        ptls_clear_memory((*space)->cipher.ingress.next_secret, sizeof((*space)->cipher.ingress.next_secret));
         if ((*space)->cipher.egress.key.aead != NULL)
             dispose_cipher(&(*space)->cipher.egress.key);
         ptls_clear_memory((*space)->cipher.egress.secret, sizeof((*space)->cipher.egress.secret));
@@ -2775,12 +2800,13 @@ static quicly_error_t alloc_path_space(quicly_conn_t *conn, size_t path_index, u
         if (ps->local_cid_set.cids[0].state != QUICLY_LOCAL_CID_STATE_IDLE)
             ps->local_cid_set.cids[0].state = QUICLY_LOCAL_CID_STATE_PENDING;
 
+        size_t cid_limit = conn_local_active_cid_limit(conn);
         for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); i++)
             ps->remote_cid_set.cids[i] = (quicly_remote_cid_t){
                 .state = QUICLY_REMOTE_CID_UNAVAILABLE,
-                .sequence = i,
+                .sequence = i < cid_limit ? i : UINT64_MAX,
             };
-        ps->remote_cid_set._largest_sequence_expected = PTLS_ELEMENTSOF(ps->remote_cid_set.cids) - 1;
+        ps->remote_cid_set._largest_sequence_expected = cid_limit - 1;
     }
 
     conn->path_spaces[path_index] = ps;
@@ -3703,9 +3729,17 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_DISABLE_ACTIVE_MIGRATION, {});
     if (params->reset_stream_at)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_RESET_STREAM_AT, {});
-    if (QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT != QUICLY_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT)
-        PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
-                { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT); });
+    {
+        uint64_t active_cid_limit =
+            params->active_connection_id_limit != 0 ? params->active_connection_id_limit : QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
+        if (active_cid_limit < QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT) {
+            ret = PTLS_ERROR_LIBRARY;
+            goto Exit;
+        }
+        if (active_cid_limit != QUICLY_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT)
+            PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
+                    { ptls_buffer_push_quicint(buf, active_cid_limit); });
+    }
     if (params->max_datagram_frame_size != 0)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MAX_DATAGRAM_FRAME_SIZE,
                 { ptls_buffer_push_quicint(buf, params->max_datagram_frame_size); });
@@ -4063,8 +4097,22 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     quicly_local_cid_init_set_shared(&ps->local_cid_set, ctx->cid_encryptor, local_cid, &conn->cid_tag_alloc, 0);
     conn->super.local.cid_set.plaintext = ps->local_cid_set.plaintext;
     conn->super.local.long_header_src_cid = ps->local_cid_set.cids[0].cid;
-    quicly_remote_cid_init_set(&ps->remote_cid_set, remote_cid, ctx->tls->random_bytes);
-    ps->next_expected_cid_seq = ps->remote_cid_set.cids[0].cid.len != 0 ? 1 : 0;
+    {
+        ptls_iovec_t remote_cid_val;
+        uint8_t remote_cid_buf[QUICLY_MIN_INITIAL_DCID_LEN];
+        if (remote_cid == NULL) {
+            ctx->tls->random_bytes(remote_cid_buf, sizeof(remote_cid_buf));
+            remote_cid_val = ptls_iovec_init(remote_cid_buf, sizeof(remote_cid_buf));
+            remote_cid = &remote_cid_val;
+        }
+        size_t cid_limit = local_active_cid_limit(ctx);
+        conn->local_cid_limit = (uint8_t)cid_limit;
+        quicly_remote_cid_init_set(&ps->remote_cid_set, remote_cid, ctx->tls->random_bytes);
+        ps->remote_cid_set._largest_sequence_expected = cid_limit - 1;
+        ps->next_expected_cid_seq = ps->remote_cid_set.cids[0].cid.len != 0 ? 1 : 0;
+        for (size_t i = cid_limit; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); ++i)
+            ps->remote_cid_set.cids[i].sequence = UINT64_MAX;
+    }
     assert(get_path(conn, 0)->dcid == 0 && ps->remote_cid_set.cids[0].sequence == 0 &&
            ps->remote_cid_set.cids[0].state == QUICLY_REMOTE_CID_IN_USE && "paths[0].dcid uses cids[0]");
     conn->super.state = QUICLY_STATE_FIRSTFLIGHT;
@@ -4200,6 +4248,7 @@ static int client_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
         ZERORTT_VALIDATE(max_stream_data.uni);
         ZERORTT_VALIDATE(max_streams_bidi);
         ZERORTT_VALIDATE(max_streams_uni);
+        ZERORTT_VALIDATE(active_connection_id_limit);
         ZERORTT_VALIDATE(reset_stream_at);
 #undef ZERORTT_VALIDATE
         if (params.max_datagram_frame_size < conn->super.remote.transport_params.max_datagram_frame_size) {
@@ -4284,6 +4333,7 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
     ptls_buffer_init(&conn->crypto.transport_params.buf, "", 0);
     {
         quicly_transport_parameters_t local_params = conn->super.ctx->transport_params;
+        local_params.active_connection_id_limit = conn_local_active_cid_limit(conn);
         /* RFC 10069 section 2.1 forbids advertising initial_max_path_id when either endpoint uses zero-length CIDs */
         if (version_is_draft(conn->super.version) || conn->path_spaces[0]->local_cid_set.cids[0].cid.len == 0 ||
             server_cid->len == 0) {
@@ -4412,6 +4462,7 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
     assert(ps->local_cid_set.cids[0].sequence == 0 && "make sure that local_cid is in expected state before sending SRT");
     {
         quicly_transport_parameters_t local_params = conn->super.ctx->transport_params;
+        local_params.active_connection_id_limit = conn_local_active_cid_limit(conn);
         /* RFC 10069 section 2.1 forbids advertising initial_max_path_id when either endpoint uses zero-length CIDs */
         if (version_is_draft(conn->super.version) || ps->remote_cid_set.cids[0].cid.len == 0 ||
             ps->local_cid_set.cids[0].cid.len == 0) {
@@ -4492,18 +4543,48 @@ static int aead_decrypt_1rtt(void *ctx, uint64_t pn, quicly_decoded_packet_t *pa
     size_t aead_index = (packet->octets.base[0] & QUICLY_KEY_PHASE_BIT) != 0;
     int ret;
 
-    /* prepare key, when not available (yet) */
-    if (space->cipher.ingress.aead[aead_index] == NULL) {
-    Retry_1RTT: {
-        /* Replace the AEAD key at the alternative slot (note: decryption key slots are shared by 0-RTT and 1-RTT), at the same time
-         * dropping 0-RTT header protection key. */
-        if (conn->application->cipher.ingress.header_protection.zero_rtt != NULL) {
-            ptls_cipher_free(conn->application->cipher.ingress.header_protection.zero_rtt);
-            conn->application->cipher.ingress.header_protection.zero_rtt = NULL;
+    /* try existing 1-RTT key when available (slot 1 may still hold the 0-RTT key) */
+    if (space->cipher.ingress.aead[aead_index] != NULL &&
+        !(aead_index == 1 && space->cipher.ingress.header_protection.zero_rtt != NULL)) {
+        ptls_aead_context_t *aead = space->cipher.ingress.aead[aead_index];
+        if ((*ptlen = aead_decrypt_core(aead, pn, packet, aead_off)) == SIZE_MAX) {
+            if (!(space->cipher.ingress.key_phase.decrypted == space->cipher.ingress.key_phase.prepared &&
+                  space->cipher.ingress.key_phase.decrypted % 2 != aead_index))
+                return QUICLY_ERROR_PACKET_IGNORED;
+            /* revert CTR payload in-place before testing next key phase */
+            aead_decrypt_core(aead, pn, packet, aead_off);
         }
+    } else {
+        *ptlen = SIZE_MAX;
+    }
+
+    /* stage and cache candidate key update without mutating retained keys until authentication succeeds */
+    if (*ptlen == SIZE_MAX) {
         ptls_cipher_suite_t *cipher = ptls_get_cipher(conn->crypto.tls);
-        if ((ret = update_1rtt_key(conn, cipher, 0, &space->cipher.ingress.aead[aead_index], space->cipher.ingress.secret)) != 0)
-            return ret;
+
+        if (space->cipher.ingress.next_aead == NULL) {
+            if ((ret = ptls_hkdf_expand_label(cipher->hash, space->cipher.ingress.next_secret, cipher->hash->digest_size,
+                                              ptls_iovec_init(space->cipher.ingress.secret, cipher->hash->digest_size), "quic ku",
+                                              ptls_iovec_init(NULL, 0), NULL)) != 0)
+                return ret;
+            if ((ret = setup_cipher(conn, QUICLY_EPOCH_1RTT, 0, NULL, &space->cipher.ingress.next_aead, cipher->aead, cipher->hash,
+                                    space->cipher.ingress.next_secret)) != 0) {
+                ptls_clear_memory(space->cipher.ingress.next_secret, sizeof(space->cipher.ingress.next_secret));
+                return ret;
+            }
+        }
+        if ((*ptlen = aead_decrypt_core(space->cipher.ingress.next_aead, pn, packet, aead_off)) == SIZE_MAX)
+            return QUICLY_ERROR_PACKET_IGNORED;
+        if (space->cipher.ingress.header_protection.zero_rtt != NULL) {
+            ptls_cipher_free(space->cipher.ingress.header_protection.zero_rtt);
+            space->cipher.ingress.header_protection.zero_rtt = NULL;
+        }
+        if (space->cipher.ingress.aead[aead_index] != NULL)
+            ptls_aead_free(space->cipher.ingress.aead[aead_index]);
+        space->cipher.ingress.aead[aead_index] = space->cipher.ingress.next_aead;
+        space->cipher.ingress.next_aead = NULL;
+        memcpy(space->cipher.ingress.secret, space->cipher.ingress.next_secret, cipher->hash->digest_size);
+        ptls_clear_memory(space->cipher.ingress.next_secret, sizeof(space->cipher.ingress.next_secret));
         ++space->cipher.ingress.key_phase.prepared;
         QUICLY_PROBE(CRYPTO_RECEIVE_KEY_UPDATE_PREPARE, conn, conn->stash.now, space->cipher.ingress.key_phase.prepared,
                      QUICLY_PROBE_HEXDUMP(space->cipher.ingress.secret, cipher->hash->digest_size));
@@ -4511,21 +4592,6 @@ static int aead_decrypt_1rtt(void *ctx, uint64_t pn, quicly_decoded_packet_t *pa
             PTLS_LOG_ELEMENT_NUMBER(phase, space->cipher.ingress.key_phase.prepared);
             PTLS_LOG_APPDATA_ELEMENT_HEXDUMP(secret, space->cipher.ingress.secret, cipher->hash->digest_size);
         });
-    }
-    }
-
-    /* decrypt */
-    ptls_aead_context_t *aead = space->cipher.ingress.aead[aead_index];
-    if ((*ptlen = aead_decrypt_core(aead, pn, packet, aead_off)) == SIZE_MAX) {
-        /* retry with a new key, if possible */
-        if (space->cipher.ingress.key_phase.decrypted == space->cipher.ingress.key_phase.prepared &&
-            space->cipher.ingress.key_phase.decrypted % 2 != aead_index) {
-            /* reapply AEAD to revert payload to the encrypted form. This assumes that the cipher used in AEAD is CTR. */
-            aead_decrypt_core(aead, pn, packet, aead_off);
-            goto Retry_1RTT;
-        }
-        /* otherwise return failure */
-        return QUICLY_ERROR_PACKET_IGNORED;
     }
 
     /* update the confirmed key phase and also the egress key phase, if necessary */
@@ -5571,7 +5637,7 @@ static int setup_path_dcid(quicly_conn_t *conn, size_t path_index)
 
 static void schedule_path_cids_blocked(quicly_conn_t *conn, quicly_path_space_t *ps)
 {
-    uint64_t sequence = ps->remote_cid_set._largest_sequence_expected + 1 - QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
+    uint64_t sequence = ps->remote_cid_set._largest_sequence_expected + 1 - conn_local_active_cid_limit(conn);
     if (ps->next_expected_cid_seq > sequence)
         sequence = ps->next_expected_cid_seq;
 
@@ -11822,7 +11888,7 @@ int quicly_build_session_ticket_auth_data(ptls_buffer_t *auth_data, const quicly
 
     ptls_buffer_push_block(auth_data, -1, {
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
-                { ptls_buffer_push_quicint(auth_data, ctx->transport_params.active_connection_id_limit); });
+                { ptls_buffer_push_quicint(auth_data, local_active_cid_limit(ctx)); });
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_DATA,
                 { ptls_buffer_push_quicint(auth_data, ctx->transport_params.max_data); });
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,

@@ -1398,7 +1398,7 @@ static void test_multipath_negotiation(void)
         ok(apply_remote_transport_params(client) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
         client->path_spaces[0]->remote_cid_set.cids[0].cid.len = cid_len;
 
-        /* key-update delay across multipath retention window */
+        /* key-update delay and forged flipped-key-phase packet rejection */
         uint64_t kp = client->application->cipher.egress.key_phase;
         client->application->cipher.egress.key_update_pn.next = client->application->cipher.egress.packets_sent;
         client->application->cipher.egress.key_update_pn.next_at = quic_now + 1;
@@ -1408,6 +1408,37 @@ static void test_multipath_negotiation(void)
         quic_now = client->application->cipher.egress.key_update_pn.next_at;
         ok(send_raw_1rtt_frame(client, server, 0, NULL, &fake_address.sa, &ping, 1) == 0);
         ok(client->application->cipher.egress.key_phase == kp + 1);
+
+        uint8_t forged[64] = {0}, mask[5] = {0}, secret_before[PTLS_MAX_DIGEST_SIZE];
+        const quicly_cid_t *dcid = get_dcid(client, 0);
+        forged[0] = 0x40; /* opposite key phase from kp + 1 == 1 */
+        memcpy(forged + 1, dcid->cid, dcid->len);
+        for (size_t i = 1 + dcid->len; i < sizeof(forged); ++i)
+            forged[i] = (uint8_t)(i * 37 + 11);
+        ptls_cipher_init(client->application->cipher.egress.key.header_protection, forged + 1 + dcid->len + 4);
+        ptls_cipher_encrypt(client->application->cipher.egress.key.header_protection, mask, mask, sizeof(mask));
+        forged[0] ^= mask[0] & 0x1f;
+        for (size_t i = 0; i < 4; ++i)
+            forged[1 + dcid->len + i] ^= mask[1 + i];
+        uint64_t prepared_before = server->application->cipher.ingress.key_phase.prepared;
+        memcpy(secret_before, server->application->cipher.ingress.secret, sizeof(secret_before));
+        struct iovec forged_iov = {.iov_base = forged, .iov_len = sizeof(forged)};
+        quicly_decoded_packet_t dec;
+        ok(decode_packets(&dec, &forged_iov, 1) == 1);
+        ok(quicly_receive(server, NULL, &fake_address.sa, &dec) == QUICLY_ERROR_PACKET_IGNORED);
+        ptls_aead_context_t *cached_next = server->application->cipher.ingress.next_aead;
+        ok(cached_next != NULL);
+        ok(server->application->cipher.ingress.key_phase.prepared == prepared_before);
+        ok(memcmp(server->application->cipher.ingress.secret, secret_before, sizeof(secret_before)) == 0);
+        /* second forged packet reuses cached candidate AEAD without re-deriving; valid packet then promotes it */
+        ok(decode_packets(&dec, &forged_iov, 1) == 1);
+        ok(quicly_receive(server, NULL, &fake_address.sa, &dec) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(server->application->cipher.ingress.next_aead == cached_next);
+        client->application->cipher.egress.key_update_pn.next = client->application->cipher.egress.packets_sent;
+        client->application->cipher.egress.key_update_pn.next_at = quic_now;
+        ok(send_raw_1rtt_frame(client, server, 0, NULL, &fake_address.sa, &ping, 1) == 0);
+        ok(server->application->cipher.ingress.next_aead == NULL &&
+           server->application->cipher.ingress.key_phase.prepared == prepared_before + 1);
         free_multipath_regression_peers(client, server, s);
     }
 
@@ -2129,6 +2160,18 @@ static void test_multipath_lifecycle(void)
         } else {
             quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
         }
+
+        quic_ctx = orig;
+        quicly_conn_t *client, *server;
+        uint8_t token[16] = {0};
+        quic_ctx.transport_params.active_connection_id_limit = 2;
+        quicly_context_t mp_saved = setup_multipath_regression_peers_limit(&client, &server, 0, 1);
+        ok(client->super.remote.transport_params.active_connection_id_limit == 2);
+        schedule_path_cids_blocked(client, client->path_spaces[1]);
+        ok(client->path_spaces[1]->path_cids_blocked.sequence == 1);
+        deliver_multipath_cid(server, client, 0, 0, 2, 1, token);
+        ok(quicly_get_state(client) == QUICLY_STATE_CLOSING);
+        free_multipath_regression_peers(client, server, mp_saved);
         quic_ctx = orig;
     }
 
@@ -2900,6 +2943,24 @@ static void test_multipath_custom_recovery(void)
         ok(path_max_datagram_frame_space(f.client, 0) > 0);
         f.client->path_spaces[0]->remote_cid_set.cids[0].sequence = saved_slot_seq;
         get_path(f.client, 0)->dcid = saved_dcid_seq;
+
+        uint64_t saved_ctx_cid_limit = f.client->super.ctx->transport_params.active_connection_id_limit;
+        uint8_t saved_conn_cid_limit = f.client->local_cid_limit;
+        uint64_t saved_largest_exp = f.client->path_spaces[1]->remote_cid_set._largest_sequence_expected;
+        uint64_t saved_next_exp = f.client->path_spaces[1]->next_expected_cid_seq;
+        f.client->local_cid_limit = 2;
+        f.client->super.ctx->transport_params.active_connection_id_limit = QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
+        f.client->path_spaces[1]->remote_cid_set._largest_sequence_expected = 1;
+        f.client->path_spaces[1]->next_expected_cid_seq = 0;
+        f.client->path_spaces[1]->path_cids_blocked.sender = QUICLY_SENDER_STATE_NONE;
+        schedule_path_cids_blocked(f.client, f.client->path_spaces[1]);
+        ok(f.client->path_spaces[1]->path_cids_blocked.sequence == 0);
+        f.client->path_spaces[1]->path_cids_blocked.sender = QUICLY_SENDER_STATE_NONE;
+        f.client->path_spaces[1]->remote_cid_set._largest_sequence_expected = saved_largest_exp;
+        f.client->path_spaces[1]->next_expected_cid_seq = saved_next_exp;
+        f.client->local_cid_limit = saved_conn_cid_limit;
+        f.client->egress.pending_flows = 0;
+        f.client->super.ctx->transport_params.active_connection_id_limit = saved_ctx_cid_limit;
 
         /* built-in scheduler: 1280-MTU backup path 0 sends only the 1200B datagram and leaves 64B for 1200-MTU primary path 1 */
         quicly_path_scheduler_t *saved_sched = f.client->super.ctx->path_scheduler;
