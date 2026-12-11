@@ -66,6 +66,8 @@ typedef struct st_quicly_sent_packet_t {
      * number of bytes in-flight for the packet, from the context of CC (becomes zero when deemed lost, but not when PTO fires)
      */
     uint16_t cc_bytes_in_flight;
+    /* wire size of the QUIC packet in bytes (preserved even if deemed lost or non-ack-eliciting) */
+    uint16_t packet_bytes;
 } quicly_sent_packet_t;
 
 typedef enum en_quicly_sentmap_event_t {
