@@ -2212,6 +2212,19 @@ static void test_set_cc(void)
     ret = quicly_get_stats(conn, &stats);
     ok(ret == 0);
     ok(strcmp(stats.cc.type->name, "reno") == 0);
+
+    /* A controller using the original positional initializer can omit the persistent congestion hook. */
+    quicly_path_recovery_t *recovery = conn->path_spaces[0]->recovery;
+    quicly_cc_type_t *type = recovery->cc.type;
+    quicly_cc_type_t legacy = {type->name,           type->cc_init,      type->cc_on_acked,
+                               type->cc_on_lost,     type->cc_on_sent,   type->cc_switch,
+                               type->cc_on_late_ack, type->cc_jumpstart, type->cc_update_cc_limited};
+    ok(legacy.cc_on_persistent_congestion == NULL);
+    recovery->cc.type = &legacy;
+    uint32_t cwnd = recovery->cc.cwnd;
+    on_persistent_congestion(&recovery->loss);
+    ok(recovery->cc.cwnd == cwnd);
+    recovery->cc.type = type;
 }
 
 static void test_cc_accel_context(void)
