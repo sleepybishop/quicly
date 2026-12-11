@@ -3944,6 +3944,7 @@ static void test_egress_udp_ceiling(void)
         test_setup_connected_peers(&client, &server);
         quicly_path_space_t *ps = client->path_spaces[0];
         ok(ps->recovery->max_udp_payload_size == 1300);
+        ok(ps->recovery->cc.cwnd_initial == quicly_cc_calc_initial_cwnd(quic_ctx.egress[0].cc.initcwnd_packets, 1300));
         ok(server->path_spaces[0]->recovery->max_udp_payload_size == 1300);
         ok(ps->recovery->pmtud.upper_bound == 1300);
         ok(quicly_set_max_udp_payload_size(client, 1199) == -1);
