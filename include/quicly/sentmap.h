@@ -187,6 +187,10 @@ struct st_quicly_sent_t {
             uint32_t path_id;
             uint64_t sequence;
         } retire_connection_id;
+        struct {
+            uint64_t token;
+            size_t path_index;
+        } datagram_scheduler;
     } data;
 };
 
