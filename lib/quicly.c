@@ -7714,10 +7714,12 @@ static quicly_error_t on_ack_datagram_scheduler(quicly_sentmap_t *map, const qui
                                                 quicly_sent_t *sent)
 {
     (void)packet;
+    (void)acked;
     quicly_conn_t *conn = get_conn_from_sentmap(map);
     quicly_datagram_scheduler_t *sched = conn->super.ctx->datagram_scheduler;
     if (sched != NULL && sched->on_acked != NULL)
-        sched->on_acked(sched, conn, sent->data.datagram_scheduler.path_index, sent->data.datagram_scheduler.token, acked);
+        sched->on_acked(sched, conn, sent->data.datagram_scheduler.path_index, sent->data.datagram_scheduler.token,
+                        map->current_event);
     return 0;
 }
 
@@ -7766,9 +7768,14 @@ static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_c
         if (fits_open_pkt) {
             if (sched->write(sched, conn, s->path_index, token, s->dst + hdr_len, payload_len) != 0)
                 break;
+            s->pulled_dgrams[s->num_pulled_dgrams++] = (quicly_datagram_packetized_t){
+                .token = token,
+                .payload_len = payload_len,
+            };
             quicly_error_t ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING);
             assert(ret == 0);
             if (sched->on_acked != NULL) {
+                ps->recovery->loss.sentmap.always_notify_cb = on_ack_datagram_scheduler;
                 quicly_sent_t *sent = quicly_sentmap_allocate(&ps->recovery->loss.sentmap, on_ack_datagram_scheduler);
                 if (sent == NULL)
                     return PTLS_ERROR_NO_MEMORY;
@@ -7780,15 +7787,11 @@ static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_c
             assert((size_t)(hdr_end - s->dst) == hdr_len);
             size_t payload_offset = (size_t)(hdr_end - s->payload_buf.datagram);
             s->dst = hdr_end + payload_len;
+            s->pulled_dgrams[s->num_pulled_dgrams - 1].payload_offset = payload_offset;
             ++conn->super.stats.num_frames_sent.datagram;
             QUICLY_PROBE(DATAGRAM_SEND, conn, conn->stash.now, s->payload_buf.datagram + payload_offset, payload_len);
             QUICLY_LOG_CONN(datagram_send, conn,
                             { PTLS_LOG_APPDATA_ELEMENT_HEXDUMP(payload, s->payload_buf.datagram + payload_offset, payload_len); });
-            s->pulled_dgrams[s->num_pulled_dgrams++] = (quicly_datagram_packetized_t){
-                .token = token,
-                .payload_offset = payload_offset,
-                .payload_len = payload_len,
-            };
             if (isolate_pkt)
                 s->isolate_pulled_dgram_pkt = 1;
             continue;
@@ -7829,6 +7832,7 @@ static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_c
         if (ret != 0)
             return ret;
         if (sched->on_acked != NULL) {
+            ps->recovery->loss.sentmap.always_notify_cb = on_ack_datagram_scheduler;
             quicly_sent_t *sent = quicly_sentmap_allocate(&ps->recovery->loss.sentmap, on_ack_datagram_scheduler);
             if (sent == NULL)
                 return PTLS_ERROR_NO_MEMORY;

@@ -174,9 +174,10 @@ typedef struct st_quicly_datagram_scheduler_t {
     size_t (*count_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
     /* discards provider state for path_index, or all paths on connection teardown when path_index == SIZE_MAX */
     void (*discard_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
-    /* optional sentmap callback: acked != 0 on QUIC ACK, acked == 0 on RACK loss, PTO, or expiry */
+    /* optional sentmap callback receiving the exact sentmap event (ACKED, PTO, LOST, EXPIRED);
+     * not invoked during quicly_free() where discard_path(SIZE_MAX) tears down scheduler state */
     void (*on_acked)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token,
-                     int acked);
+                     quicly_sentmap_event_t event);
 } quicly_datagram_scheduler_t;
 
 /**

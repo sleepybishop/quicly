@@ -147,10 +147,12 @@ quicly_error_t quicly_sentmap_update(quicly_sentmap_t *map, quicly_sentmap_iter_
         map->bytes_in_flight -= packet.cc_bytes_in_flight;
         iter->p->data.packet.cc_bytes_in_flight = 0;
     }
+    map->current_event = event;
     iter->p->data.packet.frames_in_flight = 0;
 
     int should_notify = event == QUICLY_SENTMAP_EVENT_ACKED || packet.frames_in_flight,
         should_discard = event == QUICLY_SENTMAP_EVENT_ACKED || event == QUICLY_SENTMAP_EVENT_EXPIRED;
+    int notify_cb_stopped = 0;
 
     /* Advance to next packet, while if necessary, doing either or both of the following:
      * * discard entries (if should_discard is set)
@@ -160,8 +162,12 @@ quicly_error_t quicly_sentmap_update(quicly_sentmap_t *map, quicly_sentmap_iter_
         --map->num_packets;
     }
     for (next_entry(iter); iter->p->acked != quicly_sentmap__type_packet; next_entry(iter)) {
-        if (should_notify && (ret = iter->p->acked(map, &packet, event == QUICLY_SENTMAP_EVENT_ACKED, iter->p)) != 0)
+        int notify_entry =
+            should_notify || (map->always_notify_cb != NULL && iter->p->acked == map->always_notify_cb && !notify_cb_stopped);
+        if (notify_entry && (ret = iter->p->acked(map, &packet, event == QUICLY_SENTMAP_EVENT_ACKED, iter->p)) != 0) {
             should_notify = 0;
+            notify_cb_stopped = 1;
+        }
         if (should_discard)
             discard_entry(map, iter);
     }
