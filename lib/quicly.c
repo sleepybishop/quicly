@@ -9508,6 +9508,17 @@ static quicly_error_t emit_datagram_queue(quicly_conn_t *conn, quicly_send_conte
     return 0;
 }
 
+static quicly_error_t on_ack_datagram_scheduler(quicly_sentmap_t *map, const quicly_sent_packet_t *packet, int acked,
+                                                quicly_sent_t *sent)
+{
+    (void)packet;
+    quicly_conn_t *conn = get_conn_from_sentmap(map);
+    quicly_datagram_scheduler_t *sched = conn->super.ctx->datagram_scheduler;
+    if (sched != NULL && sched->on_acked != NULL)
+        sched->on_acked(sched, conn, sent->data.datagram_scheduler.path_index, sent->data.datagram_scheduler.token, acked);
+    return 0;
+}
+
 static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_context_t *s)
 {
     quicly_datagram_scheduler_t *sched = conn->super.ctx->datagram_scheduler;
@@ -9555,6 +9566,13 @@ static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_c
                 break;
             quicly_error_t ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING);
             assert(ret == 0);
+            if (sched->on_acked != NULL) {
+                quicly_sent_t *sent = quicly_sentmap_allocate(&ps->recovery->loss.sentmap, on_ack_datagram_scheduler);
+                if (sent == NULL)
+                    return PTLS_ERROR_NO_MEMORY;
+                sent->data.datagram_scheduler.token = token;
+                sent->data.datagram_scheduler.path_index = s->path_index;
+            }
             *s->dst = QUICLY_FRAME_TYPE_DATAGRAM_WITHLEN;
             uint8_t *hdr_end = quicly_encodev(s->dst + 1, payload_len);
             assert((size_t)(hdr_end - s->dst) == hdr_len);
@@ -9608,6 +9626,13 @@ static quicly_error_t emit_datagram_scheduler(quicly_conn_t *conn, quicly_send_c
         quicly_error_t ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING);
         if (ret != 0)
             return ret;
+        if (sched->on_acked != NULL) {
+            quicly_sent_t *sent = quicly_sentmap_allocate(&ps->recovery->loss.sentmap, on_ack_datagram_scheduler);
+            if (sent == NULL)
+                return PTLS_ERROR_NO_MEMORY;
+            sent->data.datagram_scheduler.token = token;
+            sent->data.datagram_scheduler.path_index = s->path_index;
+        }
         assert((size_t)(s->dst_end - s->dst) >= required_space);
         *s->dst++ = QUICLY_FRAME_TYPE_DATAGRAM_WITHLEN;
         s->dst = quicly_encodev(s->dst, payload_len);
