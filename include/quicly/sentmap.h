@@ -285,6 +285,10 @@ struct st_quicly_sentmap_t {
     uint64_t expired_head_from;
     /** next PN after a safe expiration gap at the tail; zero when there is no such gap */
     uint64_t expired_tail_until;
+    /** sentmap event currently being dispatched inside quicly_sentmap_update */
+    quicly_sentmap_event_t current_event;
+    /** optional callback notified on every sentmap event even after PTO clears frames_in_flight */
+    quicly_sent_acked_cb always_notify_cb;
 };
 
 typedef struct st_quicly_sentmap_iter_t {
