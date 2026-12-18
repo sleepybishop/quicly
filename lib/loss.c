@@ -40,6 +40,7 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
 
     if (loss->persistent_congestion.expired_loss_pn < loss->persistent_congestion.first_rtt_sample_pn ||
         loss->persistent_congestion.first_rtt_sample_pn == UINT64_MAX) {
+        loss->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
         loss->persistent_congestion.expired_loss_pn = UINT64_MAX;
         loss->persistent_congestion.expired_loss_start_at = INFINITY;
     }
@@ -49,27 +50,33 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
      * heavy loss; in such case, 32 is more than enough, yet small enough that the memory footprint does not matter. */
     const quicly_sent_packet_t *sent;
     quicly_error_t ret;
+    int skipped_inflight = 0;
     while ((sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
         if (!is_closing && loss->sentmap.num_packets < 32)
             break;
         if (sent->cc_bytes_in_flight != 0) {
             /* cannot retire packets with cc_bytes_in_flight, but we may find retirable ones later in the map */
+            skipped_inflight = 1;
             quicly_sentmap_skip(iter);
             continue;
         }
-        /* preserve earliest uninterrupted lost packet across sentmap expiry for persistent congestion */
-        if (sent->packet_number >= loss->persistent_congestion.first_rtt_sample_pn && sent->ack_eliciting) {
+        /* preserve earliest uninterrupted lost packet before the retained sentmap head for persistent congestion */
+        if (!skipped_inflight && sent->packet_number >= loss->persistent_congestion.first_rtt_sample_pn && sent->ack_eliciting) {
             size_t ack_idx = 0;
             if (loss->persistent_congestion.expired_loss_start_at == INFINITY) {
+                loss->persistent_congestion.expired_loss_start_pn = sent->packet_number;
                 loss->persistent_congestion.expired_loss_start_at = sent->sent_at;
                 loss->persistent_congestion.expired_loss_pn = sent->packet_number;
             } else if (sent->packet_number > loss->persistent_congestion.expired_loss_pn) {
-                if (has_ack_between(loss, &ack_idx, loss->persistent_congestion.expired_loss_pn, sent->packet_number))
+                if (has_ack_between(loss, &ack_idx, loss->persistent_congestion.expired_loss_pn, sent->packet_number)) {
+                    loss->persistent_congestion.expired_loss_start_pn = sent->packet_number;
                     loss->persistent_congestion.expired_loss_start_at = sent->sent_at;
+                }
                 loss->persistent_congestion.expired_loss_pn = sent->packet_number;
             } else if (sent->packet_number < loss->persistent_congestion.expired_loss_pn &&
                        !has_ack_between(loss, &ack_idx, sent->packet_number, loss->persistent_congestion.expired_loss_pn) &&
                        sent->sent_at < loss->persistent_congestion.expired_loss_start_at) {
+                loss->persistent_congestion.expired_loss_start_pn = sent->packet_number;
                 loss->persistent_congestion.expired_loss_start_at = sent->sent_at;
             }
         }
@@ -86,6 +93,7 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
         size_t ack_idx = 0;
         if (sent->packet_number > loss->persistent_congestion.expired_loss_pn &&
             has_ack_between(loss, &ack_idx, loss->persistent_congestion.expired_loss_pn, sent->packet_number)) {
+            loss->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
             loss->persistent_congestion.expired_loss_start_at = INFINITY;
             loss->persistent_congestion.expired_loss_pn = UINT64_MAX;
         }
@@ -140,6 +148,7 @@ static void detect_persistent_congestion(quicly_loss_t *loss, uint64_t max_lost_
     if (detected) {
         /* advance past all lost packets so far so this congestion period is not reported again */
         loss->persistent_congestion.first_rtt_sample_pn = previous_lost_pn + 1;
+        loss->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
         loss->persistent_congestion.expired_loss_pn = UINT64_MAX;
         loss->persistent_congestion.expired_loss_start_at = INFINITY;
         on_persistent_congestion(loss);

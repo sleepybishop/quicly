@@ -378,6 +378,61 @@ static void test_bbr_persistent_congestion(void)
         quicly_free(client);
         quicly_free(server);
     }
+
+    /* a late ACK for a packet expired during init_acks_iter still suppresses persistent congestion */
+    {
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        uint64_t pn = client->egress.packet_number, events = client->egress.cc.state.bbr.persistent_events;
+        double sent_at = (double)quic_now;
+        client->egress.loss.rtt.latest = client->egress.loss.rtt.minimum = client->egress.loss.rtt.smoothed = 20;
+        client->egress.loss.rtt.variance = 5;
+        bbr_record_test_packet(client, pn, sent_at, 1000);
+        bbr_record_test_packet(client, pn + 1, sent_at + 1, 1000);
+        bbr_lose_test_packet(client, pn, sent_at + 40);
+        bbr_lose_test_packet(client, pn + 1, sent_at + 40);
+        for (uint64_t i = 2; i <= 38; ++i)
+            bbr_record_test_packet(client, pn + i, sent_at + 600 + (double)i, 1000);
+        client->egress.last_retransmittable_sent_at = sent_at + 638;
+        quic_now += 700;
+        lock_now(client, 0);
+        quicly_ranges_t ack_ranges;
+        quicly_ranges_init(&ack_ranges);
+        ok(quicly_ranges_add(&ack_ranges, pn + 1, pn + 2) == 0);
+        ok(quicly_ranges_add(&ack_ranges, pn + 38, pn + 39) == 0);
+        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        quicly_ranges_clear(&ack_ranges);
+        ok(client->egress.cc.state.bbr.persistent_events == events);
+        unlock_now(client);
+        quicly_free(client);
+        quicly_free(server);
+    }
+
+    /* controllers without cc_on_persistent_congestion do not allocate ACK history on out-of-order ACKs */
+    {
+        quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        uint64_t pn = client->egress.packet_number;
+        double sent_at = (double)quic_now;
+        for (uint64_t i = 0; i < 4; ++i) {
+            ok(quicly_sentmap_prepare(&client->egress.loss.sentmap, pn + i, sent_at + (double)i, QUICLY_EPOCH_1RTT) == 0);
+            quicly_sentmap_commit(&client->egress.loss.sentmap, 1000, 0);
+        }
+        client->egress.packet_number = pn + 4;
+        client->egress.last_retransmittable_sent_at = sent_at + 3;
+        quic_now += 20;
+        lock_now(client, 0);
+        quicly_ranges_t ack_ranges;
+        quicly_ranges_init(&ack_ranges);
+        ok(quicly_ranges_add(&ack_ranges, pn + 2, pn + 4) == 0);
+        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        quicly_ranges_clear(&ack_ranges);
+        ok(client->egress.loss.persistent_congestion.acked_packets.num_ranges == 0);
+        unlock_now(client);
+        quicly_free(client);
+        quicly_free(server);
+    }
     quic_ctx = saved;
     quic_now = saved_now;
 }
@@ -739,17 +794,28 @@ static void test_bbr_blackout(void)
     quic_now = saved_now;
 }
 
+static void wrap_bbr_init(quicly_init_cc_t *self, quicly_cc_t *cc, const quicly_cc_conf_t *conf, uint16_t max_udp_payload_size,
+                          int64_t now)
+{
+    (void)self;
+    quicly_cc_bbr_init.cb(&quicly_cc_bbr_init, cc, conf, max_udp_payload_size, now);
+}
+
 static void test_bbr_configuration(void)
 {
-    quicly_context_t ctx = quic_ctx;
-    ctx.egress[0].cc.init_cc = &quicly_cc_bbr_init;
-    for (size_t i = 0; i != 2; ++i) {
-        ctx.egress[0].pacing = i != 0;
-        ctx.egress[0].ecn = i == 0 ? QUICLY_ECN_MODE_CLASSIC : QUICLY_ECN_MODE_L4S;
-        quicly_conn_t *conn = NULL;
-        ok(quicly_connect(&conn, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
-                          NULL) != 0);
-        ok(conn == NULL);
+    quicly_init_cc_t wrapper = {wrap_bbr_init};
+    quicly_init_cc_t *const inits[] = {&quicly_cc_bbr_init, &wrapper};
+    for (size_t j = 0; j != PTLS_ELEMENTSOF(inits); ++j) {
+        quicly_context_t ctx = quic_ctx;
+        ctx.egress[0].cc.init_cc = inits[j];
+        for (size_t i = 0; i != 2; ++i) {
+            ctx.egress[0].pacing = i != 0;
+            ctx.egress[0].ecn = i == 0 ? QUICLY_ECN_MODE_CLASSIC : QUICLY_ECN_MODE_L4S;
+            quicly_conn_t *conn = NULL;
+            ok(quicly_connect(&conn, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                              NULL, NULL) != 0);
+            ok(conn == NULL);
+        }
     }
 }
 

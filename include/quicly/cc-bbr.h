@@ -139,7 +139,7 @@ typedef struct st_quicly_cc_bbr_t {
     uint64_t ack_max_pn, ecn_ce_end_pn, ecn_recovery_end, persistent_events;
     uint64_t undo_pending, undo_pending_lost;
     uint64_t ack_lost, last_lost_since_sent, last_lost_tx_in_flight;
-    uint32_t undo_epoch, undo_epoch_seq;
+    uint32_t undo_epoch, undo_epoch_seq, undo_num_loss_episodes;
     unsigned probe_rtt_round_done : 1;
     unsigned idle_restart : 1;
     unsigned is_loss_in_round : 1;

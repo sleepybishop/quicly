@@ -643,6 +643,8 @@ static void test_startup_high_loss_and_next_round_promotion(void)
         if (mode == 0) {
             ok(!undone_cc.state.bbr.full_bw_reached && undone_cc.state.bbr.state == QUICLY_BBR_STATE_STARTUP);
             ok(undone_cc.state.bbr.pacing_gain_h == 277 && undone_cc.num_loss_episodes_undone == 1);
+            ok(undone_cc.recovery_end == 0 && undone_cc.num_loss_episodes == 0);
+            ok(undone_cc.cwnd_exiting_slow_start == 0 && undone_cc.exit_slow_start_at == INT64_MAX);
         }
         run_startup_pn_range_case(8, 0, mode, &exited_early, &exited, &events, NULL);
         ok(events == 1 && !exited_early && !exited);
@@ -660,7 +662,7 @@ static void test_startup_high_loss_and_next_round_promotion(void)
         ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10.0 + (double)pn));
     }
     /* open loss round 1 with PN 1 lost while max sent PN is 5 */
-    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11.0, 110.0, 6);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 6, 11.0, 110.0);
     ok(b->is_loss_in_round && b->loss_round_max_pkt_id == 5);
     /* send round-2 packets (PN 6..9) after round 1 opened */
     for (uint64_t pn = 6; pn < 10; ++pn) {
@@ -668,13 +670,19 @@ static void test_startup_high_loss_and_next_round_promotion(void)
         ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 115.0 + (double)pn));
     }
     /* lose round-2 PN 6 and PN 8 before round 1 closes; they must queue in next_round_losses */
-    lose_bbr_unit_pkt(&cc, &loss, packets + 6, 6, 121.0, 215.0, 10);
-    lose_bbr_unit_pkt(&cc, &loss, packets + 8, 8, 123.0, 215.0, 10);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 6, 6, 10, 121.0, 215.0);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 8, 8, 10, 123.0, 215.0);
     ok(b->next_round_losses.events == 2 && b->pending_losses.events == 1);
     /* ACK PN 9 to close round 1; round 1 has only 1 loss event (stays in STARTUP) and promotes round 2's 2 events */
     ack_bbr_unit_pkt(&cc, &loss, packets + 9, 9, 124.0, 224.0, 1, 10, NULL);
     ok(b->loss_round_start && !b->full_bw_reached && b->state == QUICLY_BBR_STATE_STARTUP);
     ok(b->is_loss_in_round && b->loss_events_in_round == 2 && b->bytes_lost_in_round == 2400);
+
+    /* undoing round 1 after round 2 has promoted losses must preserve round 2's losses and recovery end */
+    ack_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11.0, 225.0, 1, 10, NULL);
+    ok(cc.num_loss_episodes_undone == 1);
+    ok(b->is_loss_in_round && b->loss_events_in_round == 2 && b->bytes_lost_in_round == 2400);
+    ok(cc.recovery_end == 10 && cc.num_loss_episodes == 1);
 }
 
 static void test_rtt_filters_growth_and_probe_rtt(void)

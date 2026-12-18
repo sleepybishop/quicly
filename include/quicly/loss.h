@@ -169,6 +169,7 @@ typedef struct quicly_loss_t {
     /* state used to recognize persistent congestion */
     struct {
         uint64_t first_rtt_sample_pn;
+        uint64_t expired_loss_start_pn;
         uint64_t expired_loss_pn;
         double expired_loss_start_at;
         quicly_ranges_t acked_packets;
@@ -222,6 +223,7 @@ static void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly
                                         uint64_t next_pn, size_t epoch, double now, double sent_at, uint64_t ack_delay_encoded,
                                         quicly_loss_ack_received_kind_t kind);
 static void quicly_loss_reset_persistent_congestion(quicly_loss_t *r, uint64_t first_rtt_sample_pn);
+static void quicly_loss_on_ack_block(quicly_loss_t *r, uint64_t start_pn, uint64_t end_pn, uint64_t sentmap_head_pn);
 static quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t packet_number);
 /* This function updates the loss detection timer and indicates to the caller how many packets should be sent.
  * After calling this function, app should:
@@ -348,6 +350,7 @@ inline void quicly_loss_init(quicly_loss_t *r, const quicly_loss_conf_t *conf, f
                          .time_of_last_packet_sent = 0,
                          .largest_acked_packet_plus1 = {.per_epoch = {0}, .all_ = 0},
                          .persistent_congestion = {.first_rtt_sample_pn = UINT64_MAX,
+                                                   .expired_loss_start_pn = UINT64_MAX,
                                                    .expired_loss_pn = UINT64_MAX,
                                                    .expired_loss_start_at = INFINITY},
                          .total_bytes_sent = 0,
@@ -478,9 +481,20 @@ inline void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly
 inline void quicly_loss_reset_persistent_congestion(quicly_loss_t *r, uint64_t first_rtt_sample_pn)
 {
     r->persistent_congestion.first_rtt_sample_pn = first_rtt_sample_pn;
+    r->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
     r->persistent_congestion.expired_loss_pn = UINT64_MAX;
     r->persistent_congestion.expired_loss_start_at = INFINITY;
     quicly_ranges_clear(&r->persistent_congestion.acked_packets);
+}
+
+inline void quicly_loss_on_ack_block(quicly_loss_t *r, uint64_t start_pn, uint64_t end_pn, uint64_t sentmap_head_pn)
+{
+    if (r->persistent_congestion.expired_loss_start_at != INFINITY && start_pn < sentmap_head_pn &&
+        end_pn >= r->persistent_congestion.expired_loss_start_pn) {
+        r->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
+        r->persistent_congestion.expired_loss_pn = UINT64_MAX;
+        r->persistent_congestion.expired_loss_start_at = INFINITY;
+    }
 }
 
 inline quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t packet_number)
@@ -492,6 +506,7 @@ inline quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t pac
     if (quicly_sentmap_get(&iter)->packet_number == packet_number) {
         /* in-order ack at the head of sentmap; no older sentmap entry remains */
         if (r->persistent_congestion.expired_loss_pn != UINT64_MAX && packet_number > r->persistent_congestion.expired_loss_pn) {
+            r->persistent_congestion.expired_loss_start_pn = UINT64_MAX;
             r->persistent_congestion.expired_loss_pn = UINT64_MAX;
             r->persistent_congestion.expired_loss_start_at = INFINITY;
         }

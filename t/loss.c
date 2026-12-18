@@ -671,6 +671,32 @@ static void test_persistent_congestion(void)
     detect_loss_after_ack(&loss);
     ok(num_persistent_congestion == 0);
     quicly_loss_dispose(&loss);
+
+    /* an ACK block covering an expired lost packet clears expired_loss; blocks outside [start, head) preserve it */
+    init_persistent_congestion_test(&loss);
+    send_ack_eliciting(&loss, 1, QUICLY_EPOCH_1RTT, 11);
+    for (uint64_t pn = 2; pn <= 36; ++pn)
+        send_ack_eliciting(&loss, pn, QUICLY_EPOCH_1RTT, 500 + (double)pn);
+    now = 600;
+    quicly_sentmap_iter_t iter;
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
+    ok(quicly_sentmap_get(&iter)->packet_number == 1);
+    /* lose pn 1 first so it can expire on the next init_sentmap_iter */
+    acked(&loss, 36, QUICLY_EPOCH_1RTT);
+    ok(quicly_loss_detect_loss(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 1, on_loss_detected) == 0);
+    send_ack_eliciting(&loss, 37, QUICLY_EPOCH_1RTT, 610);
+    now = 620;
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
+    uint64_t head_pn = quicly_sentmap_get(&iter)->packet_number;
+    ok(head_pn > 1 && loss.persistent_congestion.expired_loss_start_pn == 1);
+    /* ACK block strictly before expired_loss_start_pn or at/above head_pn preserves expired_loss */
+    quicly_loss_on_ack_block(&loss, 0, 0, head_pn);
+    quicly_loss_on_ack_block(&loss, head_pn, head_pn + 1, head_pn);
+    ok(loss.persistent_congestion.expired_loss_start_at != INFINITY);
+    /* ACK block intersecting [expired_loss_start_pn, head_pn) clears expired_loss */
+    quicly_loss_on_ack_block(&loss, 1, 1, head_pn);
+    ok(loss.persistent_congestion.expired_loss_start_at == INFINITY);
+    quicly_loss_dispose(&loss);
 }
 
 void test_loss(void)
