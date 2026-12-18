@@ -20,19 +20,24 @@ static void bbr_deliver_datagrams(quicly_conn_t *dst, struct iovec *datagrams, s
     }
 }
 
-static quicly_error_t bbr_process_test_ack(quicly_conn_t *conn, quicly_ranges_t *ranges)
+static quicly_error_t bbr_process_test_ack_with_ce(quicly_conn_t *conn, quicly_ranges_t *ranges, uint64_t ce)
 {
     uint8_t buf[128];
-    uint64_t ecn[3] = {0};
+    uint64_t ecn[3] = {0, 0, ce};
     uint8_t *end = quicly_encode_ack_frame(buf, buf + sizeof(buf), ranges, ecn, 0);
     assert(end != NULL);
     struct st_quicly_handle_payload_state_t state = {
         .src = buf + 1,
         .end = end,
         .epoch = QUICLY_EPOCH_1RTT,
-        .frame_type = QUICLY_FRAME_TYPE_ACK,
+        .frame_type = buf[0],
     };
     return handle_ack_frame(conn, &state);
+}
+
+static quicly_error_t bbr_process_test_ack(quicly_conn_t *conn, quicly_ranges_t *ranges)
+{
+    return bbr_process_test_ack_with_ce(conn, ranges, 0);
 }
 
 static void test_bbr_native(void)
@@ -322,6 +327,67 @@ static void bbr_lose_test_packet(quicly_conn_t *conn, uint64_t pn, double now)
     ok(quicly_sentmap_update(&conn->egress.loss.sentmap, &iter, QUICLY_SENTMAP_EVENT_LOST) == 0);
 }
 
+static void bbr_ack_test_packet(quicly_conn_t *conn, uint64_t pn, int64_t now, uint64_t ce_count)
+{
+    quicly_ranges_t ranges;
+    quicly_ranges_init(&ranges);
+    ok(quicly_ranges_add(&ranges, pn, pn + 1) == 0);
+    quic_now = now;
+    lock_now(conn, 0);
+    ok(bbr_process_test_ack_with_ce(conn, &ranges, ce_count) == 0);
+    unlock_now(conn);
+    quicly_ranges_clear(&ranges);
+}
+
+static void test_bbr_ecn_episode_undo(void)
+{
+    quicly_context_t saved = quic_ctx;
+    int64_t saved_now = quic_now;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_bbr_init;
+    quic_ctx.egress[0].pacing = 1;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    client->egress.ecn.state = QUICLY_ECN_ON;
+    quicly_cc_t *cc = &client->egress.cc;
+    uint64_t pn = client->egress.packet_number;
+    int64_t start = quic_now;
+    uint32_t episodes = cc->num_loss_episodes, ecn_only = cc->num_ecn_loss_episodes, undone = cc->num_loss_episodes_undone;
+
+    /* A spurious loss inside a CE-only episode temporarily changes its classification. */
+    bbr_record_test_packet(client, pn, start + 10, 1200);
+    bbr_record_test_packet(client, pn + 1, start + 11, 1200);
+    bbr_ack_test_packet(client, pn, start + 100, 1);
+    ok(cc->num_loss_episodes == episodes + 1 && cc->num_ecn_loss_episodes == ecn_only + 1 && cc->recovery_end == pn + 2);
+    bbr_record_test_packet(client, pn + 2, start + 103, 1200);
+    bbr_ack_test_packet(client, pn + 2, start + 342, 1);
+    ok(cc->num_loss_episodes == episodes + 1 && cc->num_ecn_loss_episodes == ecn_only && !cc->episode_by_ecn);
+    bbr_ack_test_packet(client, pn + 1, start + 343, 1);
+    ok(cc->num_loss_episodes == episodes + 1 && cc->num_ecn_loss_episodes == ecn_only + 1 && cc->episode_by_ecn);
+    ok(cc->recovery_end == pn + 2 && cc->num_loss_episodes_undone == undone);
+
+    /* An ACK for an ACK-only packet detects loss without ending BBR's preceding CE recovery. */
+    bbr_record_test_packet(client, pn + 3, start + 350, 1200);
+    bbr_ack_test_packet(client, pn + 3, start + 450, 2);
+    ok(cc->num_loss_episodes == episodes + 2 && cc->recovery_end == pn + 4);
+    bbr_record_test_packet(client, pn + 4, start + 460, 1200);
+    bbr_record_test_packet(client, pn + 5, start + 465, 0);
+    bbr_record_test_packet(client, pn + 6, start + 470, 1200);
+    bbr_ack_test_packet(client, pn + 5, start + 750, 2);
+    ok(cc->num_loss_episodes == episodes + 3 && cc->recovery_end == pn + 7 && cc->state.bbr.in_loss_recovery);
+    bbr_ack_test_packet(client, pn + 4, start + 751, 2);
+    ok(cc->num_loss_episodes == episodes + 2 && cc->num_loss_episodes_undone == undone + 1);
+    ok(cc->recovery_end == pn + 4 && cc->episode_by_ecn);
+
+    /* The still-outstanding packet starts a fresh loss episode when its loss is confirmed. */
+    bbr_record_test_packet(client, pn + 7, start + 760, 1200);
+    bbr_ack_test_packet(client, pn + 7, start + 870, 2);
+    ok(cc->num_loss_episodes == episodes + 3 && cc->num_ecn_loss_episodes == ecn_only + 2 && !cc->episode_by_ecn);
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved;
+    quic_now = saved_now;
+}
+
 static void test_bbr_congestion_and_undo(void)
 {
     quicly_conn_t conn = {0};
@@ -358,6 +424,8 @@ static void test_bbr_congestion_and_undo(void)
     quicly_bbr_packet_acked(cc, packets + 1, 1, 1000, 3001);
     ok(cc->num_loss_episodes_undone == 1);
     quicly_loss_dispose(loss);
+
+    subtest("ecn-episode-undo", test_bbr_ecn_episode_undo);
 }
 
 static void test_bbr_persistent_congestion(void)
@@ -368,9 +436,16 @@ static void test_bbr_persistent_congestion(void)
     quic_ctx.egress[0].cc.init_cc = &quicly_cc_bbr_init;
     quic_ctx.egress[0].cc.initcwnd_packets = 100;
     quic_ctx.egress[0].pacing = 1;
-    for (int ack_middle = 0; ack_middle != 2; ++ack_middle) {
+    for (int scenario = 0; scenario != 3; ++scenario) {
+        int ack_middle = scenario == 1, with_ce = scenario == 2;
         quicly_conn_t *client, *server;
         test_setup_connected_peers(&client, &server);
+        quicly_cc_t *cc = &client->egress.cc;
+        quicly_cc_bbr_t *bbr = &cc->state.bbr;
+        uint64_t cwnd_before = cc->cwnd;
+        uint32_t episodes_before = cc->num_loss_episodes, ecn_episodes_before = cc->num_ecn_loss_episodes;
+        if (with_ce)
+            client->egress.ecn.state = QUICLY_ECN_ON;
         uint64_t pn = client->egress.packet_number, events = client->egress.cc.state.bbr.persistent_events;
         double sent_at = (double)quic_now;
         bbr_record_test_packet(client, pn, sent_at, 1000);
@@ -387,10 +462,32 @@ static void test_bbr_persistent_congestion(void)
         if (ack_middle)
             ok(quicly_ranges_add(&ack_ranges, pn + 1, pn + 2) == 0);
         ok(quicly_ranges_add(&ack_ranges, pn + 3, pn + 4) == 0);
-        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        ok(bbr_process_test_ack_with_ce(client, &ack_ranges, with_ce) == 0);
         quicly_ranges_clear(&ack_ranges);
         ok(client->egress.cc.state.bbr.persistent_events == events + (uint64_t)!ack_middle);
         unlock_now(client);
+        if (!ack_middle) {
+            uint32_t reduced_cwnd = client->egress.cc.cwnd;
+            uint32_t undone = client->egress.cc.num_loss_episodes_undone;
+            uint64_t ecn_cap = bbr->ecn_cwnd, ecn_bw = bbr->ecn_bw;
+            ok(reduced_cwnd == 4 * client->egress.max_udp_payload_size);
+            if (with_ce) {
+                ok(ecn_cap == cwnd_before * 7 / 10 && ecn_bw != UINT64_MAX);
+                ok(bbr->full_bw_reached && cc->num_loss_episodes == episodes_before + 1);
+            }
+            ++quic_now;
+            lock_now(client, 0);
+            ok(quicly_ranges_add(&ack_ranges, pn, pn + 1) == 0);
+            ok(quicly_ranges_add(&ack_ranges, pn + 2, pn + 3) == 0);
+            ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+            quicly_ranges_clear(&ack_ranges);
+            unlock_now(client);
+            ok(client->egress.cc.num_loss_episodes_undone == undone + 1 && client->egress.cc.cwnd > reduced_cwnd + 2000);
+            if (with_ce) {
+                ok(bbr->ecn_cwnd == ecn_cap && bbr->ecn_bw == ecn_bw && cc->cwnd <= ecn_cap && bbr->full_bw_reached);
+                ok(cc->num_loss_episodes == episodes_before + 1 && cc->num_ecn_loss_episodes == ecn_episodes_before + 1);
+            }
+        }
         quicly_free(client);
         quicly_free(server);
     }
@@ -420,6 +517,51 @@ static void test_bbr_persistent_congestion(void)
         quicly_ranges_clear(&ack_ranges);
         ok(client->egress.cc.state.bbr.persistent_events == events);
         unlock_now(client);
+        quicly_free(client);
+        quicly_free(server);
+    }
+
+    /* A genuine persistent-congestion interval in the next loss round survives undo of a separate, earlier loss. */
+    {
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        quicly_cc_t *cc = &client->egress.cc;
+        uint64_t pn = client->egress.packet_number;
+        double sent_at = (double)quic_now;
+        client->egress.loss.rtt.latest = client->egress.loss.rtt.minimum = client->egress.loss.rtt.smoothed = 100;
+        client->egress.loss.rtt.variance = 5;
+        for (uint64_t i = 0; i <= 3; ++i)
+            bbr_record_test_packet(client, pn + i, sent_at + i, i == 0 ? 1200 : 0);
+        client->egress.last_retransmittable_sent_at = sent_at;
+        quic_now = sent_at + 105;
+        lock_now(client, 0);
+        quicly_ranges_t ack_ranges;
+        quicly_ranges_init(&ack_ranges);
+        ok(quicly_ranges_add(&ack_ranges, pn + 3, pn + 4) == 0);
+        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        quicly_ranges_clear(&ack_ranges);
+        unlock_now(client);
+        ok(cc->state.bbr.undo_pending == 1 && cc->state.bbr.persistent_events == 0);
+
+        for (uint64_t i = 4; i <= 14; ++i)
+            bbr_record_test_packet(client, pn + i, sent_at + (i < 8 ? 120 : 700) + i, i <= 11 ? 1200 : 0);
+        client->egress.last_retransmittable_sent_at = sent_at + 711;
+        quic_now = sent_at + 855;
+        lock_now(client, 0);
+        ok(quicly_ranges_add(&ack_ranges, pn + 14, pn + 15) == 0);
+        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        quicly_ranges_clear(&ack_ranges);
+        unlock_now(client);
+        ok(cc->state.bbr.persistent_events == 1 && cc->cwnd == 4 * client->egress.max_udp_payload_size);
+        uint32_t reduced_cwnd = cc->cwnd;
+        quic_now = sent_at + 856;
+        lock_now(client, 0);
+        ok(quicly_ranges_add(&ack_ranges, pn, pn + 1) == 0);
+        ok(bbr_process_test_ack(client, &ack_ranges) == 0);
+        quicly_ranges_clear(&ack_ranges);
+        unlock_now(client);
+        ok(cc->state.bbr.undo_pending == 0 && cc->num_loss_episodes_undone == 1);
+        ok(cc->cwnd <= reduced_cwnd + 1200);
         quicly_free(client);
         quicly_free(server);
     }

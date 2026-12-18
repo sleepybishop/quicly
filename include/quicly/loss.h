@@ -137,6 +137,14 @@ typedef struct st_quicly_loss_expired_packet_t {
     double sent_at;
 } quicly_loss_expired_packet_t;
 
+typedef struct st_quicly_loss_congestion_report_t {
+    uint64_t first_pn, last_pn;
+    size_t num_packets;
+    /* original separator bounds the covered run until a newly observed ACK is processed */
+    uint64_t next_ack_pn, first_late_ack_pn;
+    double congestion_period, closed_at;
+} quicly_loss_congestion_report_t;
+
 typedef struct quicly_loss_t {
     /**
      * configuration
@@ -176,13 +184,27 @@ typedef struct quicly_loss_t {
     /* state used to recognize persistent congestion */
     struct {
         uint64_t first_rtt_sample_pn;
+        uint64_t generation;
+        uint64_t largest_lost_pn_plus1;
+        uint64_t num_reports;
+        /* ACKs below the sentmap head close runs outside the retained reports */
+        uint64_t closed_before_pn;
+        uint64_t first_dirty_report_pn, last_dirty_report_pn;
         quicly_ranges_t acked_packets;
         struct {
             quicly_loss_expired_packet_t *entries;
             size_t count;
             size_t capacity;
         } expired_lost;
+        struct {
+            quicly_loss_congestion_report_t *entries;
+            size_t count, capacity;
+        } reports;
+        /* snapshot for the persistent congestion callback */
+        quicly_loss_congestion_report_t reported;
+        /* opt in before invoking ACK history hooks or requesting persistent-congestion detection */
         uint8_t enabled;
+        uint8_t separator_changed;
     } persistent_congestion;
     /**
      * Total number of application data bytes sent when the last tail occurred, not including retransmissions.
@@ -204,7 +226,7 @@ typedef struct quicly_loss_t {
      * sentmap
      */
     quicly_sentmap_t sentmap;
-    /* read-only packet view, valid only during the loss notification callback */
+    /* current sentmap position, valid only during the loss notification callback */
     const quicly_sentmap_iter_t *on_loss_iter;
 } quicly_loss_t;
 
@@ -359,7 +381,7 @@ inline void quicly_loss_init(quicly_loss_t *r, const quicly_loss_conf_t *conf, f
                          .pto_count = 0,
                          .time_of_last_packet_sent = 0,
                          .largest_acked_packet_plus1 = {.per_epoch = {0}, .all_ = 0},
-                         .persistent_congestion = {.first_rtt_sample_pn = UINT64_MAX, .enabled = 1},
+                         .persistent_congestion = {.first_rtt_sample_pn = UINT64_MAX},
                          .total_bytes_sent = 0,
                          .loss_time = INT64_MAX,
                          .alarm_at = INT64_MAX};
@@ -375,6 +397,10 @@ inline void quicly_loss_dispose(quicly_loss_t *r)
     r->persistent_congestion.expired_lost.entries = NULL;
     r->persistent_congestion.expired_lost.count = 0;
     r->persistent_congestion.expired_lost.capacity = 0;
+    free(r->persistent_congestion.reports.entries);
+    r->persistent_congestion.reports.entries = NULL;
+    r->persistent_congestion.reports.count = 0;
+    r->persistent_congestion.reports.capacity = 0;
     quicly_sentmap_dispose(&r->sentmap);
 }
 
@@ -492,32 +518,56 @@ inline void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly
 inline void quicly_loss_reset_persistent_congestion(quicly_loss_t *r, uint64_t first_rtt_sample_pn)
 {
     r->persistent_congestion.first_rtt_sample_pn = first_rtt_sample_pn;
+    ++r->persistent_congestion.generation;
+    r->persistent_congestion.largest_lost_pn_plus1 = 0;
+    r->persistent_congestion.closed_before_pn = 0;
+    r->persistent_congestion.separator_changed = 0;
+    memset(&r->persistent_congestion.reported, 0, sizeof(r->persistent_congestion.reported));
     r->persistent_congestion.expired_lost.count = 0;
+    r->persistent_congestion.reports.count = 0;
     if (!r->persistent_congestion.enabled) {
         free(r->persistent_congestion.expired_lost.entries);
         r->persistent_congestion.expired_lost.entries = NULL;
         r->persistent_congestion.expired_lost.capacity = 0;
+        free(r->persistent_congestion.reports.entries);
+        r->persistent_congestion.reports.entries = NULL;
+        r->persistent_congestion.reports.capacity = 0;
     }
     quicly_ranges_clear(&r->persistent_congestion.acked_packets);
 }
 
 inline quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t packet_number)
 {
-    if (!r->persistent_congestion.enabled || packet_number < r->persistent_congestion.first_rtt_sample_pn)
+    if (!r->persistent_congestion.enabled)
         return 0;
+    if (packet_number < r->persistent_congestion.first_rtt_sample_pn)
+        return 0;
+    uint64_t reports_end_pn = r->persistent_congestion.reports.count != 0
+                                  ? r->persistent_congestion.reports.entries[r->persistent_congestion.reports.count - 1].next_ack_pn
+                                  : 0;
+    if (r->persistent_congestion.reports.count != 0 &&
+        (r->persistent_congestion.separator_changed || packet_number < reports_end_pn))
+        return quicly_loss_on_ack_block(r, packet_number, packet_number);
     quicly_sentmap_iter_t iter;
     quicly_sentmap_init_iter(&r->sentmap, &iter);
     if (quicly_sentmap_get(&iter)->packet_number == packet_number) {
         /* in-order ack at the head of sentmap; no older sentmap entry remains */
-        size_t drop = 0;
-        while (drop < r->persistent_congestion.expired_lost.count &&
-               r->persistent_congestion.expired_lost.entries[drop].packet_number <= packet_number)
-            ++drop;
-        if (drop != 0) {
-            r->persistent_congestion.expired_lost.count -= drop;
-            if (r->persistent_congestion.expired_lost.count != 0)
-                memmove(r->persistent_congestion.expired_lost.entries, r->persistent_congestion.expired_lost.entries + drop,
-                        r->persistent_congestion.expired_lost.count * sizeof(r->persistent_congestion.expired_lost.entries[0]));
+        if (r->persistent_congestion.reports.count != 0) {
+            if (r->persistent_congestion.expired_lost.count != 0 &&
+                r->persistent_congestion.expired_lost.entries[r->persistent_congestion.expired_lost.count - 1].packet_number >=
+                    reports_end_pn)
+                return quicly_loss_on_ack_block(r, packet_number, packet_number);
+        } else {
+            size_t drop = 0;
+            while (drop < r->persistent_congestion.expired_lost.count &&
+                   r->persistent_congestion.expired_lost.entries[drop].packet_number <= packet_number)
+                ++drop;
+            if (drop != 0) {
+                r->persistent_congestion.expired_lost.count -= drop;
+                if (r->persistent_congestion.expired_lost.count != 0)
+                    memmove(r->persistent_congestion.expired_lost.entries, r->persistent_congestion.expired_lost.entries + drop,
+                            r->persistent_congestion.expired_lost.count * sizeof(r->persistent_congestion.expired_lost.entries[0]));
+            }
         }
         if (r->persistent_congestion.acked_packets.num_ranges != 0)
             return quicly_ranges_subtract(&r->persistent_congestion.acked_packets, 0, packet_number + 1);

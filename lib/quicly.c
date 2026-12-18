@@ -3566,6 +3566,7 @@ static void log_bbr_event(quicly_conn_t *conn, quicly_bbr_log_event_t event, uin
         PTLS_LOG_ELEMENT_NUMBER(cwnd, conn->egress.cc.cwnd);
         PTLS_LOG_ELEMENT_NUMBER(inflight, b->bytes_in_flight);
         PTLS_LOG_ELEMENT_NUMBER(pacing_rate, quicly_bbr_pacing_rate(&conn->egress.cc));
+        /* nominal phase gain; pacing rate includes the RTT guard and any ECN cap */
         PTLS_LOG_ELEMENT_NUMBER(pacing_gain_h, b->pacing_gain_h);
         PTLS_LOG_ELEMENT_NUMBER(cwnd_gain_h, b->cwnd_gain_h);
         PTLS_LOG_ELEMENT_NUMBER(send_quantum, b->send_quantum);
@@ -3984,6 +3985,13 @@ static int is_point5rtt_with_no_handshake_data_to_send(quicly_conn_t *conn)
     return stream->sendstate.pending.num_ranges == 0 && stream->sendstate.acked.ranges[0].end == stream->sendstate.size_inflight;
 }
 
+static int limit_pacer_burst_to_one_msec(const quicly_conn_t *conn)
+{
+    /* after loss bounds BBR's inflight model, large bursts add queue delay to its bandwidth probes */
+    return conn->egress.cc.type == &quicly_cc_type_bbr && conn->egress.cc.state.bbr.full_bw_reached &&
+           conn->egress.cc.state.bbr.inflight_longterm != UINT64_MAX;
+}
+
 static int64_t pacer_can_send_at(quicly_conn_t *conn)
 {
     if (conn->egress.pacer == NULL)
@@ -3991,7 +3999,8 @@ static int64_t pacer_can_send_at(quicly_conn_t *conn)
 
     uint16_t mtu = conn->egress.max_udp_payload_size;
     uint32_t bytes_per_msec = calc_pacer_send_rate(conn);
-    int64_t at = quicly_pacer_can_send_at(conn->egress.pacer, bytes_per_msec, mtu);
+    int limit_burst = limit_pacer_burst_to_one_msec(conn);
+    int64_t at = quicly_pacer_can_send_at_with_burst_limit(conn->egress.pacer, bytes_per_msec, mtu, limit_burst);
     if (conn->egress.cc.type == &quicly_cc_type_bbr && conn->egress.loss.sentmap.bytes_in_flight == 0) {
         const quicly_cc_bbr_t *b = &conn->egress.cc.state.bbr;
         /* wake when probe_rtt expiry lifts pacing rate earlier than the pre-expiry drain deadline */
@@ -3999,7 +4008,7 @@ static int64_t pacer_can_send_at(quicly_conn_t *conn)
             int64_t done_at = (int64_t)(b->probe_rtt_done_stamp / QUICLY_BBR_MILLISECONDS) + 1;
             if (at > done_at) {
                 uint32_t post_rate = quicly_bbr_effective_pacing_rate(&conn->egress.cc, 0, (double)done_at);
-                int64_t post_at = quicly_pacer_can_send_at(conn->egress.pacer, post_rate, mtu);
+                int64_t post_at = quicly_pacer_can_send_at_with_burst_limit(conn->egress.pacer, post_rate, mtu, limit_burst);
                 if (post_at < done_at)
                     post_at = done_at;
                 if (post_at < at)
@@ -6074,7 +6083,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
         if (conn->egress.pacer != NULL) {
             uint32_t bytes_per_msec = calc_pacer_send_rate(conn);
             pacer_window =
-                quicly_pacer_get_window(conn->egress.pacer, conn->stash.now, bytes_per_msec, conn->egress.max_udp_payload_size);
+                quicly_pacer_get_window_with_burst_limit(conn->egress.pacer, conn->stash.now, bytes_per_msec,
+                                                         conn->egress.max_udp_payload_size, limit_pacer_burst_to_one_msec(conn));
         }
         uint64_t min_bytes = (uint64_t)min_packets_to_send * conn->egress.max_udp_payload_size;
         s->send_window_min = min_bytes < amp_window ? min_bytes : amp_window;
@@ -6361,7 +6371,7 @@ int quicly_set_cc(quicly_conn_t *conn, quicly_cc_type_t *cc)
     quicly_cc_type_t *prev = conn->egress.cc.type;
     conn->egress.cc = next;
     int had_pc = prev->cc_on_persistent_congestion != NULL, has_pc = next.type->cc_on_persistent_congestion != NULL;
-    if (!had_pc && has_pc) {
+    if (has_pc && prev != next.type) {
         conn->egress.loss.persistent_congestion.enabled = 1;
         if (conn->egress.loss.persistent_congestion.first_rtt_sample_pn != UINT64_MAX)
             quicly_loss_reset_persistent_congestion(&conn->egress.loss, conn->egress.packet_number);
@@ -7132,7 +7142,7 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     });
 
     /* loss-detection  */
-    uint64_t prev_first_rtt_sample_pn = conn->egress.loss.persistent_congestion.first_rtt_sample_pn;
+    uint64_t prev_persistent_congestion_reports = conn->egress.loss.persistent_congestion.num_reports;
     if ((ret = quicly_loss_detect_loss_after_ack(
              &conn->egress.loss, conn->stash.now, conn->super.remote.transport_params.max_ack_delay,
              conn->initial == NULL && conn->handshake == NULL, on_loss_detected,
@@ -7151,7 +7161,8 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     }
 
     /* ECN: report CE as congestion; for L4S, the counts have already been fed to the marking estimator through `cc_on_acked` */
-    if (ecn_counts.ce != 0 && conn->egress.loss.persistent_congestion.first_rtt_sample_pn == prev_first_rtt_sample_pn)
+    if (ecn_counts.ce != 0 && (conn->egress.cc.type == &quicly_cc_type_bbr ||
+                               conn->egress.loss.persistent_congestion.num_reports == prev_persistent_congestion_reports))
         notify_congestion_to_cc(conn, 0, frame.largest_acknowledged, conn->egress.packet_number);
 
     setup_next_send(conn);

@@ -13,8 +13,10 @@ extern "C" {
 #define QUICLY_BBR_MILLISECONDS UINT64_C(1000000)
 #define QUICLY_BBR_PACKET_ACKED 1U
 #define QUICLY_BBR_PACKET_LOST 2U
+#define QUICLY_BBR_PACKET_PROBE_UP 4U
 
 struct st_quicly_cc_t;
+struct quicly_loss_t;
 
 /* return min(floor(a * b / divisor), UINT64_MAX); divisor must be nonzero */
 static inline uint64_t quicly_bbr_muldiv(uint64_t a, uint64_t b, uint64_t divisor)
@@ -121,25 +123,26 @@ typedef struct st_quicly_cc_bbr_t {
     uint64_t rng, start_pn, initial_cwnd, cwnd, bytes_in_flight, delivery_rate_sec, pacing_interval_m;
     size_t mtu, send_quantum;
     uint64_t latest_rtt, raw_min_rtt, congestion_recovery_start_ts;
-    uint64_t min_rtt, min_rtt_stamp, probe_rtt_done_stamp, probe_rtt_min_delay, probe_rtt_min_stamp;
+    uint64_t min_rtt, min_rtt_stamp, probe_rtt_done_stamp, probe_rtt_min_delay, probe_rtt_min_stamp, rtt_floor_stamp;
     uint64_t probe_rtt_interval, min_rtt_filterlen;
     uint64_t prior_cwnd, extra_acked_interval_start, extra_acked_delivered, extra_acked;
     uint64_t bw_latest, inflight_latest, bw_shortterm, inflight_shortterm, inflight_longterm, ecn_bw, ecn_cwnd;
     uint64_t next_round_delivered, round_count, drain_start_round, rounds_since_probe_up;
     uint64_t full_bw, max_bw, bw, cycle_count, cycle_stamp, bw_probe_wait, bw_probe_up_acked;
-    uint64_t probe_up_acked_per_inc, bdp, pacing_gain_h, cwnd_gain_h;
+    uint64_t probe_up_first_pn, probe_up_acked_per_inc, bdp, pacing_gain_h, cwnd_gain_h;
     size_t full_bw_count, bw_probe_up_rounds, loss_events_in_round, undo_loss_events_in_round;
     quicly_bbr_state_t state, undo_state;
     quicly_bbr_ack_phase_t ack_phase;
     uint64_t undo_bw_shortterm, undo_inflight_shortterm, undo_inflight_longterm, undo_round_count;
     uint64_t undo_bytes_lost_in_round, undo_loss_round_max_inflight;
+    uint64_t undo_cwnd, undo_recovery_start_ts, undo_recovery_end;
     int64_t undo_last_lost_pkt_num, last_lost_pkt_num, loss_round_max_pkt_id;
     uint64_t loss_round_delivered, loss_round_count, loss_round_max_inflight, bytes_lost_in_round;
     uint64_t event_time, ack_packet_id, ack_bytes, ack_largest_sent_at, ack_rtt, pending_lost, last_lost_sent_at;
-    uint64_t ack_max_pn, ecn_ce_end_pn, ecn_recovery_end, persistent_events;
+    uint64_t ack_max_pn, ack_cwnd_before_persistent, ecn_ce_end_pn, ecn_recovery_end, persistent_events;
     uint64_t undo_pending, undo_pending_lost;
     uint64_t ack_lost, last_lost_since_sent, last_lost_tx_in_flight;
-    uint32_t undo_epoch, undo_epoch_seq, undo_num_loss_episodes;
+    uint32_t undo_epoch, undo_epoch_seq, undo_num_loss_episodes, undo_reclassified_episode;
     unsigned probe_rtt_round_done : 1;
     unsigned idle_restart : 1;
     unsigned is_loss_in_round : 1;
@@ -167,6 +170,9 @@ typedef struct st_quicly_cc_bbr_t {
     unsigned undo_was_in_startup : 1;
     unsigned last_lost_in_undo_epoch : 1;
     unsigned undo_counted_episode : 1;
+    unsigned undo_episode_has_ecn : 1;
+    unsigned undo_episode_has_other_loss : 1;
+    unsigned undo_previous_episode_by_ecn : 1;
 } quicly_cc_bbr_t;
 
 const char *quicly_bbr_state_name(quicly_bbr_state_t state);
@@ -174,6 +180,8 @@ const char *quicly_bbr_ack_phase_name(quicly_bbr_ack_phase_t phase);
 uint64_t quicly_bbr_time(double ms);
 void quicly_bbr_wf_update(quicly_bbr_wf_t *wf, uint64_t value, uint64_t ts);
 void quicly_bbr_configure(struct st_quicly_cc_t *cc, uint16_t mtu, double initial_rtt, uint64_t start_pn, double now);
+void quicly_bbr_on_persistent_congestion(struct st_quicly_cc_t *cc, const struct quicly_loss_t *loss, int64_t now, uint32_t mtu,
+                                         int undoable);
 void quicly_bbr_begin_ack(struct st_quicly_cc_t *cc, double now);
 void quicly_bbr_update_rtt(struct st_quicly_cc_t *cc, float latest_rtt, double sent_at, double now);
 int quicly_bbr_packet_sent(struct st_quicly_cc_t *cc, quicly_bbr_packet_t *packet, uint16_t bytes, uint32_t inflight, uint64_t pn,

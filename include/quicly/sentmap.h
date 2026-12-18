@@ -65,6 +65,8 @@ typedef struct st_quicly_sent_packet_t {
      * number of bytes in-flight for the packet, from the context of CC (becomes zero when deemed lost, but not when PTO fires)
      */
     uint16_t cc_bytes_in_flight;
+    /* BBR undo epoch that owns this loss, or zero when outside that epoch */
+    uint32_t bbr_loss_epoch;
 } quicly_sent_packet_t;
 
 typedef enum en_quicly_sentmap_event_t {

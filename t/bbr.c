@@ -369,6 +369,181 @@ static void init_probe_bw_up(quicly_cc_t *cc, quicly_loss_t *loss)
     b->cwnd = cc->cwnd = 100000;
 }
 
+static void test_high_loss_ack_inflight(void)
+{
+    static const struct {
+        size_t first_acked, last_acked;
+        int app_limited, elapsed_ms;
+        uint64_t expected;
+    } cases[] = {
+        {4, 8, 0, 100, 6000}, /* only five packets delivered, despite a nine-packet flight */
+        {0, 7, 0, 100, 8400}, /* eight delivered, but at most seven from the loss-adjusted flight */
+        {0, 0, 0, 100, 4800}, /* the reported loss covers the entire sampled flight */
+        {4, 8, 1, 100, 4800}, /* application-limited sample */
+        {4, 8, 0, 0, 4800},   /* no delivery-rate sample */
+    };
+    for (size_t i = 0; i != PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_probe_bw_up(&cc, &loss);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        quicly_bbr_packet_t packets[10];
+        if (cases[i].app_limited)
+            quicly_bbr_set_app_limited(&cc, 0);
+        for (size_t pn = 0; pn != PTLS_ELEMENTSOF(packets); ++pn) {
+            loss.sentmap.bytes_in_flight += 1200;
+            ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 1));
+        }
+        double now = 1 + cases[i].elapsed_ms;
+        lose_bbr_unit_pkt(&cc, &loss, packets + 9, 9, 10, 1, now);
+
+        /* Start a probe with a finite limit. High-loss ACKs can validate an existing flight without growing the probe slope. */
+        b->state = QUICLY_BBR_STATE_PROBE_BW_UP;
+        b->inflight_longterm = 4800;
+        b->probe_up_acked_per_inc = 12000;
+        quicly_bbr_begin_ack(&cc, now);
+        for (size_t pn = cases[i].first_acked; pn <= cases[i].last_acked; ++pn) {
+            quicly_bbr_packet_acked(&cc, packets + pn, pn, 1, now);
+            loss.sentmap.bytes_in_flight -= 1200;
+        }
+        cc.type->cc_on_acked(&cc, &loss, (uint32_t)b->ack_bytes, cases[i].last_acked, (uint32_t)loss.sentmap.bytes_in_flight, 1, 10,
+                             (int64_t)now, 1200, NULL);
+        ok(b->rst.rs.lost == 1200 && (b->delivery_rate_sec != 0) == (cases[i].elapsed_ms != 0));
+        ok(b->inflight_longterm == cases[i].expected && b->bw_probe_up_acked == 0);
+    }
+}
+
+static void test_inflight_limit_delivery_record(void)
+{
+    /* four packets delivered in 24 ms yield 200 kB/s; at a 20 ms RTT, measured BDP is 4000 bytes */
+    enum {
+        ordinary,
+        app_limited,
+        ecn_capped,
+        first_ce,
+        persistent_congestion,
+        synthetic_floor,
+        probe_rtt,
+        zero_interval,
+        high_loss
+    };
+    static const struct {
+        uint64_t old_limit, old_rate;
+        unsigned floor_age_ms;
+        int condition;
+        uint64_t expected_limit;
+    } cases[] = {
+        {5600, 100000, 40, ordinary, 7000}, /* growth is capped at 25% of the previous limit */
+        {7200, 100000, 20, ordinary, 7400}, /* 125% of measured BDP plus one send quantum */
+        {8500, 100000, 20, ordinary, 8500}, /* keep a higher existing limit */
+        {5600, 200000, 20, ordinary, 5600}, /* matching the previous maximum adds no evidence */
+        {5600, 0, 20, ordinary, 5600},      /* the first rate observation establishes a baseline */
+        {5600, 100000, 41, ordinary, 5600}, /* last observation of the floor is too old */
+        {5600, 100000, 20, app_limited, 5600},
+        {5600, 100000, 20, ecn_capped, 5600},
+        {5600, 100000, 20, first_ce, 5600},
+        {5600, 100000, 20, persistent_congestion, 5600},
+        {5600, 100000, 20, synthetic_floor, 5600},
+        {5600, 100000, 20, probe_rtt, 5600},
+        {5600, 100000, 20, zero_interval, 5600},
+        {5600, 100000, 20, high_loss, 5600},
+    };
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_bbr_unit(&cc, &loss, 20);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        b->full_bw_reached = 1;
+        b->state = cases[i].condition == probe_rtt ? QUICLY_BBR_STATE_PROBE_RTT : QUICLY_BBR_STATE_PROBE_BW_CRUISE;
+        b->min_rtt = b->probe_rtt_min_delay = 20 * MS;
+        b->probe_rtt_min_stamp = (100 - cases[i].floor_age_ms) * MS;
+        b->rtt_floor_stamp = cases[i].condition == synthetic_floor ? UINT64_MAX : b->probe_rtt_min_stamp;
+        b->max_bw = b->bw = cases[i].old_rate;
+        quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+        b->send_quantum = 2400;
+        b->inflight_longterm = cases[i].old_limit;
+        if (cases[i].condition == ecn_capped) {
+            b->ecn_cwnd = 4800;
+            b->ecn_bw = 100000;
+            b->ecn_ce_end_pn = 4;
+        }
+        if (cases[i].condition == app_limited)
+            quicly_bbr_set_app_limited(&cc, 0);
+
+        quicly_bbr_packet_t packets[5];
+        double sent_at = cases[i].condition == zero_interval ? 100 : 76;
+        size_t num_sent = cases[i].condition == high_loss ? 5 : 4;
+        for (size_t pn = 0; pn < num_sent; ++pn) {
+            loss.sentmap.bytes_in_flight += 1200;
+            ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, sent_at));
+        }
+        quicly_bbr_begin_ack(&cc, 100);
+        if (cases[i].condition == high_loss)
+            lose_bbr_unit_pkt(&cc, &loss, packets + 4, 4, 5, sent_at, 100);
+        for (size_t pn = 0; pn < 4; ++pn)
+            quicly_bbr_packet_acked(&cc, packets + pn, pn, sent_at, 100);
+        loss.sentmap.bytes_in_flight = 0;
+        if (cases[i].condition == persistent_congestion)
+            cc.type->cc_on_persistent_congestion(&cc, &loss, 100, 1200);
+        const quicly_cc_ecn_counts_t marked = {.total = 4, .ce = 1};
+        cc.type->cc_on_acked(&cc, &loss, 4800, 3, 0, 0, num_sent, 100, 1200, cases[i].condition == first_ce ? &marked : NULL);
+        ok(b->delivery_rate_sec == (cases[i].condition == zero_interval ? 0 : 200000));
+        ok(b->inflight_longterm == cases[i].expected_limit);
+    }
+}
+
+static void test_probe_loss_attribution(void)
+{
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    quicly_bbr_packet_t packets[4];
+    init_probe_bw_up(&cc, &loss);
+    quicly_cc_bbr_t *b = &cc.state.bbr;
+    uint64_t initial_cap = b->inflight_longterm;
+
+    /* Packet 0 belongs to the previous probe. ACK 2 ends REFILL and starts a new probe. */
+    ok(quicly_bbr_packet_sent(&cc, packets, 1200, 1200, 0, 1));
+    b->state = QUICLY_BBR_STATE_PROBE_BW_REFILL;
+    b->is_bw_probe_sample = 0;
+    ok(quicly_bbr_packet_sent(&cc, packets + 1, 1200, 2400, 1, 2));
+    ok(quicly_bbr_packet_sent(&cc, packets + 2, 1200, 3600, 2, 3));
+    loss.sentmap.bytes_in_flight = 3600;
+    ack_bbr_unit_pkt(&cc, &loss, packets + 2, 2, 3, 103, 0, 3, NULL);
+    ok(b->state == QUICLY_BBR_STATE_PROBE_BW_UP && b->probe_up_first_pn == 3);
+    lose_bbr_unit_pkt(&cc, &loss, packets, 0, 3, 1, 110);
+    ok(b->inflight_longterm == initial_cap && b->rst.lost == 1200 && cc.num_loss_episodes == 1);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 3, 2, 111);
+    ok(b->inflight_longterm == initial_cap && b->rst.lost == 2400 && cc.num_loss_episodes == 1);
+
+    /* A new probe packet sent after recovery started supplies feedback even when its loss is reported in DOWN. */
+    ok(quicly_bbr_packet_sent(&cc, packets + 3, 1200, 1200, 3, 113));
+    b->state = QUICLY_BBR_STATE_PROBE_BW_DOWN;
+    loss.sentmap.bytes_in_flight = 1200;
+    lose_bbr_unit_pkt(&cc, &loss, packets + 3, 3, 4, 113, 213);
+    ok(b->inflight_longterm < initial_cap && b->rst.lost == 3600 && cc.num_loss_episodes == 2);
+
+    /* DOWN still accepts feedback for UP, but a packet first sent in DOWN carries no probe sample. */
+    init_probe_bw_up(&cc, &loss);
+    ok(quicly_bbr_packet_sent(&cc, packets, 1200, 1200, 0, 1));
+    b->state = QUICLY_BBR_STATE_PROBE_BW_DOWN;
+    ok(quicly_bbr_packet_sent(&cc, packets + 1, 1200, 2400, 1, 2));
+    loss.sentmap.bytes_in_flight = 2400;
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 2, 2, 102);
+    ok(b->inflight_longterm == initial_cap && b->rst.lost == 1200 && cc.num_loss_episodes == 1);
+
+    /* The first loss in a 52-packet UP flight falls below 2%. The second crosses it within the same recovery episode. */
+    init_probe_bw_up(&cc, &loss);
+    quicly_bbr_packet_t flight[52];
+    for (size_t i = 0; i != PTLS_ELEMENTSOF(flight); ++i) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, flight + i, 1200, (uint32_t)loss.sentmap.bytes_in_flight, i, i));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, flight + 50, 50, 52, 50, 150);
+    ok(b->inflight_longterm == initial_cap && b->is_bw_probe_sample && cc.num_loss_episodes == 1);
+    lose_bbr_unit_pkt(&cc, &loss, flight + 51, 51, 52, 51, 151);
+    ok(b->inflight_longterm < initial_cap && !b->is_bw_probe_sample && cc.num_loss_episodes == 1);
+}
+
 static void test_loss_rounds_and_undo(void)
 {
     /* 1. sub-threshold loss undo preserves independently observed bandwidth plateau */
@@ -533,7 +708,7 @@ static void test_loss_rounds_and_undo(void)
         quicly_bbr_begin_ack(&cc, 109);
         quicly_bbr_packet_acked(&cc, packets + later_pn, later_pn, later_sent, 109);
         cc.type->cc_on_acked(&cc, &loss, 1200, later_pn, (uint32_t)loss.sentmap.bytes_in_flight, 1, 10, 109, 1200, NULL);
-        ok(cc.num_loss_episodes_undone == 1 && b->loss_events_in_round == 1 && b->bytes_lost_in_round == 2400);
+        ok(cc.num_loss_episodes_undone == 0 && b->loss_events_in_round == 1 && b->bytes_lost_in_round == 2400);
         ok(b->last_lost_pkt_num == 3 && b->rst.lost == 3600);
 
         ack_bbr_unit_pkt(&cc, &loss, packets + 8, 8, 105, 110, 1, 10, NULL);
@@ -731,7 +906,7 @@ static void test_startup_high_loss_and_next_round_promotion(void)
     loss.sentmap.bytes_in_flight += 1200;
     ok(quicly_bbr_packet_sent(&cc, many + 20, 1200, (uint32_t)loss.sentmap.bytes_in_flight, 20, 225.0));
     ack_bbr_unit_pkt(&cc, &loss, many + 20, 20, 225.0, 325.0, 1, 21, NULL);
-    ok(b->full_bw_reached && b->state == QUICLY_BBR_STATE_DRAIN);
+    ok(b->full_bw_reached && b->state != QUICLY_BBR_STATE_STARTUP && b->inflight_longterm != UINT64_MAX);
     ok(cc.cwnd_exiting_slow_start != 0 && cc.exit_slow_start_at != INT64_MAX);
     uint64_t exit_longterm = b->inflight_longterm;
     uint32_t exit_cwnd = cc.cwnd_exiting_slow_start;
@@ -742,6 +917,376 @@ static void test_startup_high_loss_and_next_round_promotion(void)
     ok(b->full_bw_reached && b->state != QUICLY_BBR_STATE_STARTUP);
     ok(b->inflight_longterm <= exit_longterm);
     ok(cc.cwnd_exiting_slow_start == exit_cwnd && cc.exit_slow_start_at == exit_at);
+
+    /* Six promoted genuine loss events justify the STARTUP exit independently of a seventh, spurious loss. */
+    init_bbr_unit(&cc, &loss, 100);
+    b = &cc.state.bbr;
+    for (uint64_t pn = 0; pn < 6; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, many + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10.0 + (double)pn));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, many + 1, 1, 6, 11.0, 110.0);
+    for (uint64_t pn = 6; pn < 22; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, many + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 115.0 + (double)pn));
+    }
+    quicly_bbr_begin_ack(&cc, 224);
+    quicly_bbr_packet_acked(&cc, many + 21, 21, 136, 224);
+    loss.sentmap.bytes_in_flight -= 1200;
+    for (uint64_t pn = 6; pn <= 16; pn += 2)
+        lose_bbr_unit_pkt(&cc, &loss, many + pn, pn, 22, 115.0 + (double)pn, 224);
+    cc.type->cc_on_acked(&cc, &loss, 1200, 21, (uint32_t)loss.sentmap.bytes_in_flight, 1, 22, 224, 1200, NULL);
+    ok(b->loss_events_in_round == 6 && !b->full_bw_reached);
+    lose_bbr_unit_pkt(&cc, &loss, many + 18, 18, 22, 133, 224.5);
+    loss.sentmap.bytes_in_flight += 1200;
+    ok(quicly_bbr_packet_sent(&cc, many + 22, 1200, (uint32_t)loss.sentmap.bytes_in_flight, 22, 225));
+    ack_bbr_unit_pkt(&cc, &loss, many + 22, 22, 225, 325, 1, 23, NULL);
+    ok(b->full_bw_reached && b->inflight_longterm != UINT64_MAX && b->undo_pending == 1);
+    exit_longterm = b->inflight_longterm;
+    exit_at = cc.exit_slow_start_at;
+    ack_bbr_unit_pkt(&cc, &loss, many + 18, 18, 133, 326, 1, 23, NULL);
+    ok(b->undo_pending == 0 && b->full_bw_reached && b->state != QUICLY_BBR_STATE_STARTUP);
+    ok(b->inflight_longterm <= exit_longterm && cc.exit_slow_start_at == exit_at);
+}
+
+static void test_secondary_loss_undo(void)
+{
+    for (int reset_recovery = 0; reset_recovery != 2; ++reset_recovery) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_bbr_unit(&cc, &loss, 100);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        quicly_bbr_packet_t packets[5];
+        for (uint64_t pn = 0; pn < 5; ++pn) {
+            loss.sentmap.bytes_in_flight += 1200;
+            ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10.0 + (double)pn));
+        }
+        lose_bbr_unit_pkt(&cc, &loss, packets, 0, 5, 10, 110);
+        ack_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11, 111, 1, 5, NULL);
+        uint64_t recovery_start = b->congestion_recovery_start_ts;
+        ok(b->in_loss_recovery && cc.num_loss_episodes == 1 && b->loss_round_start);
+        if (reset_recovery)
+            cc.type->cc_on_persistent_congestion(&cc, &loss, 111, 1200);
+        lose_bbr_unit_pkt(&cc, &loss, packets + 2, 2, 5, 12, 112);
+        ok(!b->undo_counted_episode && b->undo_pending == 1 && b->in_loss_recovery);
+        ack_bbr_unit_pkt(&cc, &loss, packets + 2, 2, 12, 113, 1, 5, NULL);
+        ok(b->undo_pending == 0 && b->in_loss_recovery == !reset_recovery &&
+           b->congestion_recovery_start_ts == (reset_recovery ? UINT64_MAX : recovery_start));
+        ok(cc.num_loss_episodes == 1 && cc.recovery_end == 5 && cc.num_loss_episodes_undone == 0 &&
+           cc.num_loss_episodes_undone_in_startup == 0);
+    }
+}
+
+static void test_loss_episode_undo(void)
+{
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    quicly_bbr_packet_t packets[4];
+
+    /* An alarm probe belongs to the original episode even though it starts the next BBR loss round. */
+    init_bbr_unit(&cc, &loss, 100);
+    for (uint64_t pn = 0; pn < 3; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10 + pn));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 4, 11, 110);
+    loss.sentmap.bytes_in_flight += 1200;
+    ok(quicly_bbr_packet_sent(&cc, packets + 3, 1200, (uint32_t)loss.sentmap.bytes_in_flight, 3, 110));
+    lose_bbr_unit_pkt(&cc, &loss, packets + 3, 3, 4, 110, 215);
+    ack_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11, 216, 1, 4, NULL);
+    ok(cc.num_loss_episodes == 1 && cc.num_loss_episodes_undone == 0 && cc.num_loss_episodes_undone_in_startup == 0);
+    ok(cc.state.bbr.bytes_lost_in_round == 1200);
+
+    /* Undoing a later episode restores the older episode's ECN attribution and recovery boundary. */
+    init_bbr_unit(&cc, &loss, 100);
+    ok(quicly_bbr_packet_sent(&cc, packets, 1200, 1200, 0, 10));
+    ok(quicly_bbr_packet_sent(&cc, packets + 1, 1200, 2400, 1, 11));
+    loss.sentmap.bytes_in_flight = 2400;
+    ack_bbr_unit_pkt(&cc, &loss, packets, 0, 10, 100, 1, 2, NULL);
+    cc.type->cc_on_lost(&cc, &loss, 0, 0, 2, 100, 1200);
+    ok(cc.num_loss_episodes == 1 && cc.num_ecn_loss_episodes == 1);
+    ok(quicly_bbr_packet_sent(&cc, packets + 2, 1200, 2400, 2, 103));
+    ok(quicly_bbr_packet_sent(&cc, packets + 3, 1200, 3600, 3, 104));
+    loss.sentmap.bytes_in_flight = 3600;
+    ack_bbr_unit_pkt(&cc, &loss, packets + 3, 3, 104, 201, 1, 4, NULL);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 2, 2, 4, 103, 240);
+    ack_bbr_unit_pkt(&cc, &loss, packets + 2, 2, 103, 241, 1, 4, NULL);
+    ok(cc.num_loss_episodes == 1 && cc.num_loss_episodes_undone == 1 && cc.recovery_end == 2 && cc.episode_by_ecn);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 4, 11, 342);
+    ok(cc.num_loss_episodes == 1 && cc.num_ecn_loss_episodes == 0 && !cc.episode_by_ecn);
+}
+
+struct st_bbr_detector_test_t {
+    quicly_loss_t loss;
+    quicly_cc_t cc;
+    quicly_bbr_packet_t packets[2];
+    int64_t now;
+};
+
+static void on_bbr_detector_loss(quicly_loss_t *loss, const quicly_sent_packet_t *sent, int is_time_threshold)
+{
+    struct st_bbr_detector_test_t *test = (void *)loss;
+    uint64_t pn = sent->packet_number;
+    assert(pn < PTLS_ELEMENTSOF(test->packets));
+    quicly_bbr_packet_lost(&test->cc, &test->packets[pn].meta, pn, sent->sent_at, (uint32_t)loss->sentmap.bytes_in_flight,
+                           test->now);
+    test->cc.type->cc_on_lost(&test->cc, loss, sent->cc_bytes_in_flight, pn, PTLS_ELEMENTSOF(test->packets) + 1, test->now, 1200);
+}
+
+static void on_bbr_detector_persistent_congestion(quicly_loss_t *loss)
+{
+    struct st_bbr_detector_test_t *test = (void *)loss;
+    ok(loss->persistent_congestion.reported.num_packets == PTLS_ELEMENTSOF(test->packets));
+    test->cc.type->cc_on_persistent_congestion(&test->cc, loss, test->now, 1200);
+}
+
+static void run_detector_persistent_congestion_undo(int classic_ecn, int clear_ecn_before_undo)
+{
+    struct st_bbr_detector_test_t test = {.now = 850};
+    quicly_loss_t *loss = &test.loss;
+    quicly_cc_t *cc = &test.cc;
+    init_bbr_unit(cc, loss, 20);
+    quicly_ranges_init(&loss->persistent_congestion.acked_packets);
+    loss->persistent_congestion.enabled = 1;
+
+    /* The standalone sampler stores metadata separately from the sentmap. */
+    uint32_t cwnd_before = cc->cwnd;
+    const double sent_at[] = {10, 700};
+    for (uint64_t pn = 0; pn < PTLS_ELEMENTSOF(test.packets); ++pn) {
+        ok(quicly_sentmap_prepare(&loss->sentmap, pn, sent_at[pn], QUICLY_EPOCH_1RTT) == 0);
+        ok(quicly_bbr_packet_sent(cc, test.packets + pn, 1200, (uint32_t)loss->sentmap.bytes_in_flight + 1200, pn, sent_at[pn]));
+        quicly_sentmap_commit(&loss->sentmap, 1200, 0);
+    }
+    quicly_loss_on_ack_received(loss, 2, UINT64_MAX, 3, QUICLY_EPOCH_1RTT, test.now, 830, 0,
+                                QUICLY_LOSS_ACK_RECEIVED_KIND_NON_ACK_ELICITING);
+    quicly_bbr_begin_ack(cc, test.now);
+    ok(quicly_loss_detect_loss_after_ack(loss, test.now, 25, 1, on_bbr_detector_loss, on_bbr_detector_persistent_congestion) == 0);
+    ok(cc->state.bbr.persistent_events == 1 && cc->cwnd == 4800);
+
+    if (classic_ecn) {
+        const quicly_cc_ecn_counts_t ecn = {.total = 1, .ce = 1};
+        cc->type->cc_on_acked(cc, loss, 0, 2, 0, 0, 3, test.now, 1200, clear_ecn_before_undo ? &ecn : NULL);
+        cc->type->cc_on_lost(cc, loss, 0, 2, 3, test.now, 1200);
+        ok(cc->state.bbr.ecn_cwnd == cwnd_before * 7 / 10);
+        ok(cc->state.bbr.undo_cwnd == cc->state.bbr.ecn_cwnd);
+        if (clear_ecn_before_undo) {
+            quicly_bbr_packet_t clean;
+            ++test.now;
+            ok(quicly_bbr_packet_sent(cc, &clean, 1200, 1200, 3, test.now));
+            loss->sentmap.bytes_in_flight = 1200;
+            ack_bbr_unit_pkt(cc, loss, &clean, 3, test.now, test.now + 20, 0, 4, NULL);
+            test.now += 20;
+            ok(cc->state.bbr.ecn_cwnd == UINT64_MAX);
+        }
+    }
+    for (uint64_t pn = 0; pn < PTLS_ELEMENTSOF(test.packets); ++pn)
+        ack_bbr_unit_pkt(cc, loss, test.packets + pn, pn, sent_at[pn], ++test.now, 0, clear_ecn_before_undo ? 4 : 3, NULL);
+    ok(cc->num_loss_episodes_undone == 1);
+    if (clear_ecn_before_undo)
+        ok(cc->cwnd <= cwnd_before * 7 / 10 + 2400);
+    else if (classic_ecn)
+        ok(cc->cwnd == cwnd_before * 7 / 10);
+    else
+        ok(cc->cwnd >= cwnd_before);
+    quicly_loss_dispose(loss);
+}
+
+static void test_detector_persistent_congestion_undo(void)
+{
+    run_detector_persistent_congestion_undo(0, 0);
+    run_detector_persistent_congestion_undo(1, 0);
+    run_detector_persistent_congestion_undo(1, 1);
+}
+
+static void test_probe_rtt_floor_refresh(void)
+{
+    /* for a 20ms floor and 1200-byte MTU, tolerance is 1ms at 100 kB/s and 0.5ms at 2.4 MB/s */
+    static const struct {
+        uint64_t bw;
+        double sample_ms;
+        int64_t now;
+        int valid, refresh_floor, expired, observed;
+    } cases[] = {
+        {100000, 21, 4900, 1, 1, 0, 1},     {100000, 21.25, 4900, 1, 0, 0, 0}, {2400000, 20.5, 4900, 1, 1, 0, 1},
+        {2400000, 20.75, 4900, 1, 0, 0, 0}, {2400000, 20.5, 4900, 0, 0, 0, 0}, {100000, 20, 5100, 1, 1, 1, 1},
+        {100000, 22, 5100, 1, 0, 1, 0},
+    };
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_bbr_unit(&cc, &loss, 20);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        b->min_rtt = b->probe_rtt_min_delay = 20 * MS;
+        b->rtt_floor_stamp = cases[i].expired ? 0 : UINT64_MAX; /* an expired floor can have genuine prior evidence */
+        b->max_bw = b->bw = cases[i].bw;
+        quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+
+        quicly_bbr_packet_t packet;
+        double sent_at = cases[i].now - cases[i].sample_ms;
+        ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, 0, sent_at));
+        quicly_bbr_begin_ack(&cc, cases[i].now);
+        b->rtt_sample_valid = cases[i].valid;
+        quicly_bbr_packet_acked(&cc, &packet, 0, sent_at, cases[i].now);
+        quicly_bbr_update_rtt(&cc, (float)cases[i].sample_ms, sent_at, cases[i].now);
+        cc.type->cc_on_acked(&cc, &loss, 1200, 0, 0, 0, 1, cases[i].now, 1200, NULL);
+        /* near-floor samples update rtt_floor_stamp without postponing ProbeRTT */
+        ok(b->probe_rtt_min_stamp == (cases[i].expired ? quicly_bbr_time(cases[i].now) : 0));
+        ok(b->rtt_floor_stamp == (cases[i].refresh_floor ? quicly_bbr_time(cases[i].now) : UINT64_MAX));
+        ok((b->rtt_floor_stamp != UINT64_MAX) == cases[i].observed);
+        ok(b->min_rtt == 20 * MS);
+        ok(b->probe_rtt_min_delay == (cases[i].expired ? quicly_bbr_time(cases[i].sample_ms) : 20 * MS));
+        ok((b->state == QUICLY_BBR_STATE_PROBE_RTT) == cases[i].expired);
+    }
+
+    /* near-floor RTT samples must not prevent ProbeRTT from triggering after probe_rtt_interval */
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    init_bbr_unit(&cc, &loss, 20);
+    quicly_cc_bbr_t *b = &cc.state.bbr;
+    b->full_bw_reached = 1;
+    b->state = QUICLY_BBR_STATE_PROBE_BW_CRUISE;
+    b->min_rtt = b->probe_rtt_min_delay = 20 * MS;
+    b->max_bw = b->bw = 100000;
+    quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+    quicly_bbr_packet_t pkts[2];
+    ok(quicly_bbr_packet_sent(&cc, pkts, 1200, 1200, 0, 4879));
+    quicly_bbr_begin_ack(&cc, 4900);
+    b->rtt_sample_valid = 1;
+    quicly_bbr_packet_acked(&cc, pkts, 0, 4879, 4900);
+    quicly_bbr_update_rtt(&cc, 21, 4879, 4900);
+    cc.type->cc_on_acked(&cc, &loss, 1200, 0, 0, 0, 1, 4900, 1200, NULL);
+    ok(b->rtt_floor_stamp == 4900 * MS && b->probe_rtt_min_stamp == 0 && b->state == QUICLY_BBR_STATE_PROBE_BW_CRUISE);
+    ok(quicly_bbr_packet_sent(&cc, pkts + 1, 1200, 1200, 1, 5079));
+    quicly_bbr_begin_ack(&cc, 5100);
+    b->rtt_sample_valid = 1;
+    quicly_bbr_packet_acked(&cc, pkts + 1, 1, 5079, 5100);
+    quicly_bbr_update_rtt(&cc, 21, 5079, 5100);
+    cc.type->cc_on_acked(&cc, &loss, 1200, 1, 0, 0, 2, 5100, 1200, NULL);
+    ok(b->state == QUICLY_BBR_STATE_PROBE_RTT);
+}
+
+static void test_probe_bw_refill_after_loss(void)
+{
+    enum { fresh, stale, unbounded, ce_cap, first_ce };
+    static const struct {
+        unsigned prior_rounds;
+        int condition, expect_refill;
+    } cases[] = {{0, fresh, 0}, {1, fresh, 1}, {1, stale, 0}, {1, unbounded, 0}, {1, ce_cap, 0}, {1, first_ce, 0}};
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_probe_bw_up(&cc, &loss);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        b->state = QUICLY_BBR_STATE_PROBE_BW_CRUISE;
+        b->pacing_gain_h = 100;
+        quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+        b->min_rtt = b->probe_rtt_min_delay = 100 * MS;
+        b->rtt_floor_stamp = (cases[i].condition == stale ? 49 : 50) * MS;
+        b->rounds_since_probe_up = cases[i].prior_rounds;
+        b->cycle_stamp = MS;
+        b->bw_probe_wait = 2 * QUICLY_BBR_SECONDS; /* ordinary probes need 63 rounds or the wall-clock timer */
+        if (cases[i].condition == unbounded)
+            b->inflight_longterm = UINT64_MAX;
+        if (cases[i].condition == ce_cap)
+            b->ecn_cwnd = b->cwnd;
+
+        quicly_bbr_packet_t packet;
+        ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, 0, 50));
+        loss.sentmap.bytes_in_flight = 1200;
+        const quicly_cc_ecn_counts_t marked = {.total = 1, .ce = 1};
+        ack_bbr_unit_pkt(&cc, &loss, &packet, 0, 50, 150, 0, 1, cases[i].condition == first_ce ? &marked : NULL);
+        ok(b->rounds_since_probe_up == cases[i].prior_rounds + 1);
+        ok(b->state == (cases[i].expect_refill ? QUICLY_BBR_STATE_PROBE_BW_REFILL : QUICLY_BBR_STATE_PROBE_BW_CRUISE));
+    }
+}
+
+static void test_probe_bw_up_pacing_at_rtt_floor(void)
+{
+    /* at 1 MB/s a quarter of the 1200-byte MTU takes 0.3 ms; missing RTT samples do not throttle UP pacing */
+    static const struct {
+        double rtt_ms;
+        int valid, new_probe;
+        uint32_t target_bytes_per_ms;
+    } cases[] = {{100, 1, 0, 1250}, {100.5, 1, 0, 1000}, {100, 0, 0, 1250}, {100.25, 1, 0, 1250}, {102, 1, 1, 1250}};
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    init_probe_bw_up(&cc, &loss);
+    quicly_cc_bbr_t *b = &cc.state.bbr;
+    b->pacing_gain_h = 125;
+    b->min_rtt = b->probe_rtt_min_delay = 100 * MS;
+    b->cycle_stamp = MS;
+    b->next_round_delivered = UINT64_MAX; /* hold the probe in UP across the ACK sequence */
+    quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_bbr_packet_t packet;
+        double sent_at = 1 + 110 * i, now = sent_at + cases[i].rtt_ms;
+        if (cases[i].new_probe)
+            b->cycle_stamp = quicly_bbr_time(sent_at);
+        ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, i, sent_at));
+        quicly_bbr_begin_ack(&cc, now);
+        quicly_bbr_packet_acked(&cc, &packet, i, sent_at, now);
+        b->rtt_sample_valid = cases[i].valid;
+        if (cases[i].valid)
+            quicly_bbr_update_rtt(&cc, (float)cases[i].rtt_ms, sent_at, now);
+        cc.type->cc_on_acked(&cc, &loss, 1200, i, 0, 0, i + 1, (int64_t)now, 1200, NULL);
+        uint32_t rate = quicly_bbr_pacing_rate(&cc), target = cases[i].target_bytes_per_ms;
+        ok(b->state == QUICLY_BBR_STATE_PROBE_BW_UP && rate >= target * 98 / 100 && rate <= target);
+    }
+}
+
+static void test_probe_bw_queue_targets(void)
+{
+    /* at a 10,000-byte BDP, UP targets 14,900 bytes unbounded or 13,600 with a finite cap and a fresh RTT floor */
+    static const struct {
+        quicly_bbr_state_t before, after;
+        quicly_bbr_ack_phase_t phase;
+        uint32_t inflight;
+        uint64_t longterm;
+        int fresh_floor, unobserved_floor, cwnd_limited;
+    } cases[] = {
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_ACK_PHASE_PROBE_STARTING, 15600, UINT64_MAX, 0, 0,
+         0},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 14900, UINT64_MAX, 1, 0,
+         0},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 14901, UINT64_MAX, 0, 0,
+         0},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 15600, 24000, 0, 0, 0},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 15600, 24000, 1, 1, 0},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 13600, 14800, 1, 0, 1},
+        {QUICLY_BBR_STATE_PROBE_BW_UP, QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_ACK_PHASE_PROBE_FEEDBACK, 13601, 14801, 1, 0, 1},
+        {QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_STATE_PROBE_BW_CRUISE, QUICLY_BBR_ACK_PHASE_INIT, 10800, UINT64_MAX, 0, 0, 0},
+        {QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_ACK_PHASE_INIT, 12000, UINT64_MAX, 0, 0, 0},
+        {QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_STATE_PROBE_BW_DOWN, QUICLY_BBR_ACK_PHASE_INIT, 10800, 12000, 0, 0, 0},
+    };
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_bbr_unit(&cc, &loss, 10);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        b->full_bw_reached = 1;
+        b->state = cases[i].before;
+        b->ack_phase = cases[i].phase;
+        b->pacing_gain_h = b->state == QUICLY_BBR_STATE_PROBE_BW_UP ? 125 : 90;
+        b->next_round_delivered = 1; /* this ACK stays in the current probe feedback phase */
+        b->min_rtt = b->probe_rtt_min_delay = 10 * MS;
+        b->max_bw = b->bw = 1000000;
+        quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+        b->bdp = 10000;
+        b->bw_probe_wait = QUICLY_BBR_SECONDS;
+        b->send_quantum = 2400;
+        b->inflight_longterm = cases[i].longterm;
+        b->cycle_stamp = 5 * MS;
+        b->probe_rtt_min_stamp = cases[i].fresh_floor ? b->cycle_stamp : b->cycle_stamp - 1;
+        b->rtt_floor_stamp = cases[i].unobserved_floor ? UINT64_MAX : b->probe_rtt_min_stamp;
+        if (cases[i].cwnd_limited)
+            b->cwnd = cc.cwnd = (uint32_t)b->inflight_longterm;
+
+        quicly_bbr_packet_t packet;
+        loss.sentmap.bytes_in_flight = cases[i].inflight + 1200;
+        ok(quicly_bbr_packet_sent(&cc, &packet, 1200, (uint32_t)loss.sentmap.bytes_in_flight, 0, 10));
+        ack_bbr_unit_pkt(&cc, &loss, &packet, 0, 10, 20, cases[i].cwnd_limited, 1, NULL);
+        ok(b->state == cases[i].after);
+    }
 }
 
 static void test_rtt_filters_growth_and_probe_rtt(void)
@@ -896,6 +1441,7 @@ static void test_rtt_filters_growth_and_probe_rtt(void)
     quicly_bbr_update_rtt(&cc, 100, 20, 120);
     cc.type->cc_on_acked(&cc, &loss, 1200, 1, 0, 0, 2, 120, 1200, NULL);
     ok(b->state == QUICLY_BBR_STATE_PROBE_BW_REFILL && b->ecn_cwnd == 35000 && b->ecn_bw == 700000 && b->bw == 700000);
+    ok(b->cycle_stamp == 120 * MS);
 
     ok(quicly_bbr_packet_sent(&cc, p + 2, 1200, 1200, 2, 130));
     quicly_bbr_begin_ack(&cc, 230);
@@ -1006,7 +1552,17 @@ void test_bbr(void)
     subtest("first-rtt-persistent-congestion", test_first_rtt_persistent_congestion);
     subtest("sampler-and-delivery-rate", test_sampler_and_delivery_rate);
     subtest("ecn-regressions", test_ecn_regressions);
+    subtest("high-loss-ack-inflight", test_high_loss_ack_inflight);
+    subtest("inflight-limit-delivery-record", test_inflight_limit_delivery_record);
+    subtest("probe-loss-attribution", test_probe_loss_attribution);
     subtest("loss-rounds-and-undo", test_loss_rounds_and_undo);
     subtest("startup-high-loss-and-next-round-promotion", test_startup_high_loss_and_next_round_promotion);
+    subtest("secondary-loss-undo", test_secondary_loss_undo);
+    subtest("loss-episode-undo", test_loss_episode_undo);
+    subtest("detector-persistent-congestion-undo", test_detector_persistent_congestion_undo);
     subtest("rtt-filters-growth-and-probe-rtt", test_rtt_filters_growth_and_probe_rtt);
+    subtest("probe-rtt-floor-refresh", test_probe_rtt_floor_refresh);
+    subtest("probe-bw-refill-after-loss", test_probe_bw_refill_after_loss);
+    subtest("probe-bw-up-pacing-at-rtt-floor", test_probe_bw_up_pacing_at_rtt_floor);
+    subtest("probe-bw-queue-targets", test_probe_bw_queue_targets);
 }
