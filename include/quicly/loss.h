@@ -32,6 +32,7 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 #include "quicly/constants.h"
+#include "quicly/ranges.h"
 #include "quicly/sentmap.h"
 
 typedef struct quicly_loss_conf_t {
@@ -165,6 +166,13 @@ typedef struct quicly_loss_t {
         uint64_t per_epoch[QUICLY_NUM_EPOCHS];
         uint64_t all_;
     } largest_acked_packet_plus1;
+    /* state used to recognize persistent congestion */
+    struct {
+        uint64_t first_rtt_sample_pn;
+        uint64_t expired_loss_pn;
+        double expired_loss_start_at;
+        quicly_ranges_t acked_packets;
+    } persistent_congestion;
     /**
      * Total number of application data bytes sent when the last tail occurred, not including retransmissions.
      */
@@ -185,9 +193,12 @@ typedef struct quicly_loss_t {
      * sentmap
      */
     quicly_sentmap_t sentmap;
+    /* read-only packet view, valid only during the loss notification callback */
+    const quicly_sentmap_iter_t *on_loss_iter;
 } quicly_loss_t;
 
 typedef void (*quicly_loss_on_detect_cb)(quicly_loss_t *loss, const quicly_sent_packet_t *lost_packet, int is_time_threshold);
+typedef void (*quicly_loss_on_persistent_congestion_cb)(quicly_loss_t *loss);
 
 typedef enum quicly_loss_ack_received_kind_t {
     QUICLY_LOSS_ACK_RECEIVED_KIND_NON_ACK_ELICITING = 0,
@@ -210,6 +221,8 @@ static void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_
 static void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly_acked, uint64_t largest_late_acked,
                                         uint64_t next_pn, size_t epoch, double now, double sent_at, uint64_t ack_delay_encoded,
                                         quicly_loss_ack_received_kind_t kind);
+static void quicly_loss_reset_persistent_congestion(quicly_loss_t *r, uint64_t first_rtt_sample_pn);
+static quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t packet_number);
 /* This function updates the loss detection timer and indicates to the caller how many packets should be sent.
  * After calling this function, app should:
  *  * send min_packets_to_send number of packets immediately. min_packets_to_send should never be 0.
@@ -219,11 +232,18 @@ static void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly
 static quicly_error_t quicly_loss_on_alarm(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
                                            size_t *min_packets_to_send, int *restrict_sending,
                                            quicly_loss_on_detect_cb on_loss_detected);
+static quicly_error_t quicly_loss_on_alarm_after_ack(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
+                                                     size_t *min_packets_to_send, int *restrict_sending,
+                                                     quicly_loss_on_detect_cb on_loss_detected,
+                                                     quicly_loss_on_persistent_congestion_cb on_persistent_congestion);
 /**
  *
  */
 quicly_error_t quicly_loss_detect_loss(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
                                        quicly_loss_on_detect_cb on_loss_detected);
+quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
+                                                 quicly_loss_on_detect_cb on_loss_detected,
+                                                 quicly_loss_on_persistent_congestion_cb on_persistent_congestion);
 /**
  * initializes the sentmap iterator, evicting the entries considered too old.
  */
@@ -327,15 +347,20 @@ inline void quicly_loss_init(quicly_loss_t *r, const quicly_loss_conf_t *conf, f
                          .pto_count = 0,
                          .time_of_last_packet_sent = 0,
                          .largest_acked_packet_plus1 = {.per_epoch = {0}, .all_ = 0},
+                         .persistent_congestion = {.first_rtt_sample_pn = UINT64_MAX,
+                                                   .expired_loss_pn = UINT64_MAX,
+                                                   .expired_loss_start_at = INFINITY},
                          .total_bytes_sent = 0,
                          .loss_time = INT64_MAX,
                          .alarm_at = INT64_MAX};
     quicly_rtt_init(&r->rtt, conf, initial_rtt);
+    quicly_ranges_init(&r->persistent_congestion.acked_packets);
     quicly_sentmap_init(&r->sentmap);
 }
 
 inline void quicly_loss_dispose(quicly_loss_t *r)
 {
+    quicly_ranges_clear(&r->persistent_congestion.acked_packets);
     quicly_sentmap_dispose(&r->sentmap);
 }
 
@@ -445,19 +470,49 @@ inline void quicly_loss_on_ack_received(quicly_loss_t *r, uint64_t largest_newly
     /* use min(ack_delay, max_ack_delay) as the ack delay */
     if (ack_delay_millisecs > *r->max_ack_delay)
         ack_delay_millisecs = *r->max_ack_delay;
+    if (r->rtt.latest == 0)
+        r->persistent_congestion.first_rtt_sample_pn = next_pn;
     quicly_rtt_update(&r->rtt, now - sent_at, ack_delay_millisecs, now);
 }
 
-inline quicly_error_t quicly_loss_on_alarm(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
-                                           size_t *min_packets_to_send, int *restrict_sending,
-                                           quicly_loss_on_detect_cb on_loss_detected)
+inline void quicly_loss_reset_persistent_congestion(quicly_loss_t *r, uint64_t first_rtt_sample_pn)
+{
+    r->persistent_congestion.first_rtt_sample_pn = first_rtt_sample_pn;
+    r->persistent_congestion.expired_loss_pn = UINT64_MAX;
+    r->persistent_congestion.expired_loss_start_at = INFINITY;
+    quicly_ranges_clear(&r->persistent_congestion.acked_packets);
+}
+
+inline quicly_error_t quicly_loss_on_packet_acked(quicly_loss_t *r, uint64_t packet_number)
+{
+    if (packet_number < r->persistent_congestion.first_rtt_sample_pn)
+        return 0;
+    quicly_sentmap_iter_t iter;
+    quicly_sentmap_init_iter(&r->sentmap, &iter);
+    if (quicly_sentmap_get(&iter)->packet_number == packet_number) {
+        /* in-order ack at the head of sentmap; no older sentmap entry remains */
+        if (r->persistent_congestion.expired_loss_pn != UINT64_MAX && packet_number > r->persistent_congestion.expired_loss_pn) {
+            r->persistent_congestion.expired_loss_pn = UINT64_MAX;
+            r->persistent_congestion.expired_loss_start_at = INFINITY;
+        }
+        if (r->persistent_congestion.acked_packets.num_ranges != 0)
+            return quicly_ranges_subtract(&r->persistent_congestion.acked_packets, 0, packet_number + 1);
+        return 0;
+    }
+    return quicly_ranges_add(&r->persistent_congestion.acked_packets, packet_number, packet_number + 1);
+}
+
+inline quicly_error_t quicly_loss_on_alarm_after_ack(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
+                                                     size_t *min_packets_to_send, int *restrict_sending,
+                                                     quicly_loss_on_detect_cb on_loss_detected,
+                                                     quicly_loss_on_persistent_congestion_cb on_persistent_congestion)
 {
     r->alarm_at = INT64_MAX;
     *min_packets_to_send = 1;
     if (r->loss_time <= now) {
         /* Time threshold loss detection. Send at least 1 packet, but no restrictions on sending otherwise. */
         *restrict_sending = 0;
-        return quicly_loss_detect_loss(r, now, max_ack_delay, is_1rtt_only, on_loss_detected);
+        return quicly_loss_detect_loss_after_ack(r, now, max_ack_delay, is_1rtt_only, on_loss_detected, on_persistent_congestion);
     }
     /* PTO. Send at least and at most 1 packet during speculative probing and 2 packets otherwise. */
     ++r->pto_count;
@@ -466,6 +521,14 @@ inline quicly_error_t quicly_loss_on_alarm(quicly_loss_t *r, int64_t now, uint32
         *min_packets_to_send = 2;
 
     return 0;
+}
+
+inline quicly_error_t quicly_loss_on_alarm(quicly_loss_t *r, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
+                                           size_t *min_packets_to_send, int *restrict_sending,
+                                           quicly_loss_on_detect_cb on_loss_detected)
+{
+    return quicly_loss_on_alarm_after_ack(r, now, max_ack_delay, is_1rtt_only, min_packets_to_send, restrict_sending,
+                                          on_loss_detected, NULL);
 }
 
 inline double quicly_loss_get_sentmap_expiration_time(quicly_loss_t *loss, uint32_t max_ack_delay)

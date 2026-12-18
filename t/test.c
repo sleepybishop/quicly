@@ -1343,6 +1343,18 @@ static void test_set_cc(void)
     ret = quicly_get_stats(conn, &stats);
     ok(ret == 0);
     ok(strcmp(stats.cc.type->name, "reno") == 0);
+
+    /* a controller using the original positional initializer can omit the persistent congestion hook */
+    quicly_cc_type_t *type = conn->egress.cc.type;
+    quicly_cc_type_t legacy = {type->name,           type->cc_init,      type->cc_on_acked,
+                               type->cc_on_lost,     type->cc_on_sent,   type->cc_switch,
+                               type->cc_on_late_ack, type->cc_jumpstart, type->cc_update_cc_limited};
+    ok(legacy.cc_on_persistent_congestion == NULL);
+    conn->egress.cc.type = &legacy;
+    uint32_t cwnd = conn->egress.cc.cwnd;
+    on_persistent_congestion(&conn->egress.loss);
+    ok(conn->egress.cc.cwnd == cwnd);
+    conn->egress.cc.type = type;
 }
 
 static void test_cc_accel_context(void)
@@ -3746,6 +3758,8 @@ static void test_stats_foreach(void)
 #undef CHECK
 }
 
+#include "bbr-native.h"
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
@@ -3876,6 +3890,15 @@ int main(int argc, char **argv)
     subtest("migration-during-handshake", test_migration_during_handshake);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
+    subtest("bbr", test_bbr);
+    subtest("bbr-native-accounting", test_bbr_native);
+    subtest("bbr-switch-clock", test_bbr_switch_clock);
+    subtest("bbr-congestion-and-undo", test_bbr_congestion_and_undo);
+    subtest("bbr-persistent-congestion", test_bbr_persistent_congestion);
+    subtest("bbr-idle-restart", test_bbr_idle_restart);
+    subtest("bbr-blackout", test_bbr_blackout);
+    subtest("bbr-configuration", test_bbr_configuration);
+    subtest("bbr-log-trace", test_bbr_log_trace);
 
     subtest("stats-foreach", test_stats_foreach);
 
