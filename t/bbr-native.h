@@ -139,7 +139,23 @@ static void test_bbr_native(void)
     quicly_pacer_t *pacer = client->egress.pacer;
     client->egress.pacer = NULL;
     ok(quicly_set_cc(client, &quicly_cc_type_bbr) == 0);
+    /* a custom wrapper whose cc_switch installs BBR must also be validated and configured */
+    struct st_quicly_cc_type_t bbr_wrapper = quicly_cc_type_cubic;
+    bbr_wrapper.name = "bbr-wrapper";
+    bbr_wrapper.cc_switch = quicly_cc_type_bbr.cc_switch;
+    ok(quicly_set_cc(client, &bbr_wrapper) == 0);
+    ok(client->egress.cc.type == &quicly_cc_type_cubic);
     client->egress.pacer = pacer;
+    quic_ctx.egress[0].ecn = QUICLY_ECN_MODE_L4S;
+    ok(quicly_set_cc(client, &bbr_wrapper) == 0);
+    ok(client->egress.cc.type == &quicly_cc_type_cubic);
+    quic_ctx.egress[0].ecn = saved.egress[0].ecn;
+    ok(quicly_set_cc(client, &bbr_wrapper) == 1);
+    ok(client->egress.cc.type == &quicly_cc_type_bbr);
+    ok(client->egress.cc.state.bbr.start_pn == client->egress.packet_number);
+    ok(client->egress.loss.persistent_congestion.enabled == 1);
+    ok(quicly_set_cc(client, &quicly_cc_type_cubic) == 1);
+    ok(client->egress.loss.persistent_congestion.enabled == 0);
 
     /* application-limited sends mark the final flight's sentmap snapshots */
     ok(quicly_set_cc(client, &quicly_cc_type_bbr) == 1);
@@ -454,6 +470,20 @@ static quicly_error_t bbr_switch_during_idle_send(quicly_stream_scheduler_t *sel
     return 0;
 }
 
+static quicly_error_t bbr_close_after_send_in_scheduler(quicly_stream_scheduler_t *self, quicly_conn_t *conn,
+                                                        quicly_send_context_t *s)
+{
+    struct st_bbr_idle_switch_scheduler_t *sched = (void *)self;
+    quicly_error_t ret = quicly_default_stream_scheduler.do_send(&quicly_default_stream_scheduler, conn, s);
+    if (ret == 0 && !sched->called++) {
+        if (s->target.first_byte_at != NULL)
+            ok(commit_send_packet(conn, s, 0) == 0);
+        ok(s->bbr_mark_block != NULL);
+        ok(quicly_close(conn, 0, NULL) == 0);
+    }
+    return ret;
+}
+
 static void test_bbr_idle_switch(void)
 {
     for (int switch_back = 0; switch_back != 2; ++switch_back) {
@@ -477,6 +507,30 @@ static void test_bbr_idle_switch(void)
         ok(client->egress.cc.type == (switch_back ? &quicly_cc_type_bbr : &quicly_cc_type_cubic));
         if (switch_back)
             ok(client->egress.cc.state.bbr.start_pn == client->egress.packet_number);
+        quic_ctx.stream_scheduler = original;
+        quicly_free(client);
+        quicly_free(server);
+    }
+
+    /* closing during do_send after committing a BBR packet invalidates the app-limited cursor without UAF */
+    {
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        quicly_stream_t *stream;
+        ok(quicly_open_stream(client, &stream, 0) == 0);
+        uint8_t payload[2000];
+        memset(payload, 0x33, sizeof(payload));
+        ok(quicly_streambuf_egress_write(stream, payload, sizeof(payload)) == 0);
+        quicly_stream_scheduler_t *original = quic_ctx.stream_scheduler;
+        struct st_bbr_idle_switch_scheduler_t sched = {.super = *original};
+        sched.super.do_send = bbr_close_after_send_in_scheduler;
+        quic_ctx.stream_scheduler = &sched.super;
+        quicly_address_t dest, src;
+        struct iovec dgrams[10];
+        uint8_t dgram_buf[15000];
+        size_t num_dgrams = PTLS_ELEMENTSOF(dgrams);
+        ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, dgram_buf, sizeof(dgram_buf)) == 0);
+        ok(sched.called == 1 && client->super.state == QUICLY_STATE_CLOSING);
         quic_ctx.stream_scheduler = original;
         quicly_free(client);
         quicly_free(server);

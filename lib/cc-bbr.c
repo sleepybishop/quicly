@@ -371,7 +371,7 @@ static void bbr_on_spurious_congestion(quicly_cc_bbr_t *b)
     b->cwnd = bbr_max(b->cwnd, b->prior_cwnd);
     if (same) {
         b->undo_loss_in_round = 0;
-        b->saw_pkt_loss = 0;
+        b->saw_pkt_loss = b->pending_lost != 0;
         bbr_reset_loss_batch(&b->pending_losses);
         b->bytes_lost_in_round = b->undo_bytes_lost_in_round;
         b->loss_events_in_round = b->undo_loss_events_in_round;
@@ -381,7 +381,8 @@ static void bbr_on_spurious_congestion(quicly_cc_bbr_t *b)
         b->is_loss_in_round = b->loss_events_in_round != 0;
     }
 
-    bbr_reset_full_bw(b);
+    if (!b->full_bw_reached || b->undo_state == QUICLY_BBR_STATE_STARTUP || b->undo_state == QUICLY_BBR_STATE_PROBE_BW_UP)
+        bbr_reset_full_bw(b);
     b->bw_shortterm = bbr_max(b->bw_shortterm, b->undo_bw_shortterm);
     b->inflight_shortterm = bbr_max(b->inflight_shortterm, b->undo_inflight_shortterm);
     b->inflight_longterm = bbr_max(b->inflight_longterm, b->undo_inflight_longterm);
@@ -411,8 +412,9 @@ static void bbr_on_spurious_congestion(quicly_cc_bbr_t *b)
 static void bbr_handle_lost_packet(quicly_cc_bbr_t *b, int64_t pn, size_t pktlen, uint64_t lost, uint64_t tx_in_flight,
                                    int is_app_limited, uint64_t ts)
 {
+    int is_next_round = bbr_is_next_loss_round_pkt(b, pn);
     b->saw_pkt_loss = 1;
-    if (bbr_is_next_loss_round_pkt(b, pn)) {
+    if (is_next_round) {
         bbr_record_loss_batch(&b->next_round_losses, pn, pktlen, tx_in_flight);
     } else {
         if (!b->is_loss_in_round) {
@@ -454,10 +456,14 @@ static void bbr_handle_lost_packet(quicly_cc_bbr_t *b, int64_t pn, size_t pktlen
                            (BBR_LOSS_THRESH_DENOM - BBR_LOSS_THRESH_NUMER);
     b->prev_probe_too_high = 1;
     b->is_bw_probe_sample = 0;
-    if (!rs.is_app_limited)
+    if (!rs.is_app_limited) {
         b->inflight_longterm = bbr_max(rs.tx_in_flight, bbr_min(b->bdp, b->cwnd) * BBR_BETA_NUMER / BBR_BETA_DENOM);
+        if (is_next_round)
+            b->undo_inflight_longterm = bbr_min(b->undo_inflight_longterm, b->inflight_longterm);
+    }
     if (b->state == QUICLY_BBR_STATE_PROBE_BW_UP) {
-        b->undo_state = QUICLY_BBR_STATE_PROBE_BW_UP;
+        if (!is_next_round)
+            b->undo_state = QUICLY_BBR_STATE_PROBE_BW_UP;
         bbr_enter_probe_bw_down(b, ts, 1);
     }
 }
@@ -492,6 +498,10 @@ static void bbr_update_congestion_signals(quicly_cc_bbr_t *b, uint64_t pkt_deliv
             b->inflight_shortterm = b->cwnd;
         b->bw_shortterm = bbr_max(b->bw_latest, b->bw_shortterm * BBR_BETA_NUMER / BBR_BETA_DENOM);
         b->inflight_shortterm = bbr_max(b->inflight_latest, b->inflight_shortterm * BBR_BETA_NUMER / BBR_BETA_DENOM);
+        if (b->loss_round_count != b->undo_round_count) {
+            b->undo_bw_shortterm = bbr_min(b->undo_bw_shortterm, b->bw_shortterm);
+            b->undo_inflight_shortterm = bbr_min(b->undo_inflight_shortterm, b->inflight_shortterm);
+        }
     }
     bbr_bound_bw_for_model(b);
     b->is_loss_in_round = 0;
@@ -690,9 +700,13 @@ static void bbr_on_ack_recv(quicly_cc_bbr_t *b, uint64_t bytes_delivered, uint64
         b->loss_events_in_round >= BBR_STARTUP_FULL_LOSS_CNT) {
         quicly_bbr_rs_t round_rs = {.tx_in_flight = b->loss_round_max_inflight, .lost = b->bytes_lost_in_round};
         if (bbr_is_inflight_too_high(&round_rs)) {
-            b->undo_state = QUICLY_BBR_STATE_STARTUP;
+            int is_undo_round = b->undo_pending != 0 && b->loss_round_count == b->undo_round_count;
+            if (is_undo_round)
+                b->undo_state = QUICLY_BBR_STATE_STARTUP;
             b->full_bw_reached = 1;
             b->inflight_longterm = bbr_max(bbr_bdp_multiple(b, b->cwnd_gain_h), b->inflight_latest);
+            if (!is_undo_round)
+                b->undo_inflight_longterm = bbr_min(b->undo_inflight_longterm, b->inflight_longterm);
         }
     }
     if (b->state == QUICLY_BBR_STATE_STARTUP && b->full_bw_reached)
@@ -893,11 +907,12 @@ void quicly_bbr_packet_acked(quicly_cc_t *cc, quicly_bbr_packet_t *packet, uint6
         if (b->undo_was_in_startup)
             cc->num_loss_episodes_undone_in_startup++;
         bbr_on_spurious_congestion(b);
-        if (!b->in_loss_recovery) {
-            if (cc->num_loss_episodes == b->undo_num_loss_episodes + 1)
-                cc->recovery_end = 0;
-            if (cc->num_loss_episodes > b->undo_num_loss_episodes)
+        if (b->undo_counted_episode) {
+            b->undo_counted_episode = 0;
+            if (cc->num_loss_episodes > 0)
                 --cc->num_loss_episodes;
+            if (!b->in_loss_recovery && cc->num_loss_episodes == b->undo_num_loss_episodes)
+                cc->recovery_end = 0;
         }
         if (!b->full_bw_reached) {
             cc->cwnd_exiting_slow_start = 0;
@@ -938,12 +953,15 @@ void quicly_bbr_packet_lost(quicly_cc_t *cc, quicly_bbr_packet_meta_t *packet, u
             b->undo_pending = b->undo_pending_lost = 0;
             b->undo_was_in_startup = b->state == QUICLY_BBR_STATE_STARTUP;
             b->undo_num_loss_episodes = cc->num_loss_episodes;
+            b->undo_counted_episode = 0;
         }
         packet->loss_epoch = b->undo_epoch;
         b->undo_pending++;
         b->undo_pending_lost += packet->bytes;
+        b->last_lost_in_undo_epoch = 1;
     } else {
         packet->loss_epoch = 0;
+        b->last_lost_in_undo_epoch = 0;
     }
     b->pending_lost += packet->bytes;
     b->bytes_in_flight = inflight >= packet->bytes ? inflight - packet->bytes : 0;
@@ -1043,12 +1061,15 @@ static void on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, 
     if (lost_pn >= cc->recovery_end) {
         cc->recovery_end = next_pn;
         cc->num_loss_episodes++;
+        if (bytes != 0 && b->last_lost_in_undo_epoch)
+            b->undo_counted_episode = 1;
     }
     if (bytes == 0) {
         /* apply a conservative classic-ECN model bound once per recovery flight; L4S is rejected on setup and switch */
         b->ecn_ce_end_pn = next_pn;
         b->undo_pending = b->undo_pending_lost = 0;
         b->undo_loss_in_round = 0;
+        b->undo_counted_episode = 0;
         b->undo_state = QUICLY_BBR_STATE_NONE;
         if (b->prev_probe_precautionary)
             b->prev_probe_too_high = 1;
@@ -1089,6 +1110,7 @@ static void on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, 
         b->congestion_recovery_start_ts = b->event_time;
     }
     b->loss_event_valid = 0;
+    b->last_lost_in_undo_epoch = 0;
     b->loss_notified = 1;
     sync_window(cc);
 }

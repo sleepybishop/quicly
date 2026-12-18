@@ -38,12 +38,13 @@ static void lose_bbr_unit_pkt(quicly_cc_t *cc, quicly_loss_t *loss, quicly_bbr_p
 static void ack_bbr_unit_pkt(quicly_cc_t *cc, quicly_loss_t *loss, quicly_bbr_packet_t *pkt, uint64_t pn, double sent_at,
                              double now, int cc_limited, uint64_t next_pn, const quicly_cc_ecn_counts_t *ecn)
 {
+    int was_lost = (pkt->meta.flags & QUICLY_BBR_PACKET_LOST) != 0;
     quicly_bbr_begin_ack(cc, now);
     quicly_bbr_packet_acked(cc, pkt, pn, sent_at, now);
-    if (loss->sentmap.bytes_in_flight >= pkt->meta.bytes)
+    if (!was_lost && loss->sentmap.bytes_in_flight >= pkt->meta.bytes)
         loss->sentmap.bytes_in_flight -= pkt->meta.bytes;
-    cc->type->cc_on_acked(cc, loss, pkt->meta.bytes, pn, (uint32_t)loss->sentmap.bytes_in_flight, cc_limited, next_pn, (int64_t)now,
-                          1200, ecn);
+    cc->type->cc_on_acked(cc, loss, was_lost ? 0 : pkt->meta.bytes, pn, (uint32_t)loss->sentmap.bytes_in_flight, cc_limited,
+                          next_pn, (int64_t)now, 1200, ecn);
 }
 
 static void test_muldiv_and_cc_switch(void)
@@ -679,10 +680,68 @@ static void test_startup_high_loss_and_next_round_promotion(void)
     ok(b->is_loss_in_round && b->loss_events_in_round == 2 && b->bytes_lost_in_round == 2400);
 
     /* undoing round 1 after round 2 has promoted losses must preserve round 2's losses and recovery end */
+    uint64_t inflight_before_late_ack = loss.sentmap.bytes_in_flight;
     ack_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11.0, 225.0, 1, 10, NULL);
+    ok(loss.sentmap.bytes_in_flight == inflight_before_late_ack);
     ok(cc.num_loss_episodes_undone == 1);
     ok(b->is_loss_in_round && b->loss_events_in_round == 2 && b->bytes_lost_in_round == 2400);
     ok(cc.recovery_end == 10 && cc.num_loss_episodes == 1);
+
+    /* undoing round 1 BEFORE round 1 closes must count promoted round-2 losses once and drop episode 1 from num_loss_episodes */
+    init_bbr_unit(&cc, &loss, 100);
+    b = &cc.state.bbr;
+    loss.sentmap.bytes_in_flight = 0;
+    for (uint64_t pn = 0; pn < 6; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10.0 + (double)pn));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 6, 11.0, 110.0);
+    for (uint64_t pn = 6; pn < 10; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, packets + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 115.0 + (double)pn));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, packets + 6, 6, 10, 121.0, 215.0);
+    lose_bbr_unit_pkt(&cc, &loss, packets + 8, 8, 10, 123.0, 215.0);
+    ok(cc.num_loss_episodes == 2 && b->in_loss_recovery && b->pending_lost == 3600);
+    ack_bbr_unit_pkt(&cc, &loss, packets + 1, 1, 11.0, 216.0, 1, 10, NULL);
+    ok(cc.num_loss_episodes_undone == 1);
+    ok(b->in_loss_recovery && b->is_loss_in_round && b->loss_events_in_round == 2 && b->bytes_lost_in_round == 2400);
+    ok(cc.recovery_end == 10 && cc.num_loss_episodes == 1);
+
+    /* an older round's undo must not reverse a newer round's STARTUP exit or restore its inflight_longterm */
+    init_bbr_unit(&cc, &loss, 100);
+    b = &cc.state.bbr;
+    quicly_bbr_packet_t many[24];
+    loss.sentmap.bytes_in_flight = 0;
+    for (uint64_t pn = 0; pn < 4; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, many + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 10.0 + (double)pn));
+    }
+    lose_bbr_unit_pkt(&cc, &loss, many + 1, 1, 4, 11.0, 110.0);
+    for (uint64_t pn = 4; pn < 20; ++pn) {
+        loss.sentmap.bytes_in_flight += 1200;
+        ok(quicly_bbr_packet_sent(&cc, many + pn, 1200, (uint32_t)loss.sentmap.bytes_in_flight, pn, 115.0 + (double)pn));
+    }
+    for (uint64_t pn = 4; pn <= 14; pn += 2)
+        lose_bbr_unit_pkt(&cc, &loss, many + pn, pn, 20, 115.0 + (double)pn, 215.0);
+    /* ACK PN 2 (sent before recovery started) to close round 1 in recovery and promote round 2's 6 events */
+    ack_bbr_unit_pkt(&cc, &loss, many + 2, 2, 12.0, 220.0, 1, 20, NULL);
+    ok(!b->full_bw_reached && b->state == QUICLY_BBR_STATE_STARTUP && b->loss_events_in_round == 6);
+    /* send PN 20 after round 2 opened and ACK it to close round 2, exiting STARTUP via high loss */
+    loss.sentmap.bytes_in_flight += 1200;
+    ok(quicly_bbr_packet_sent(&cc, many + 20, 1200, (uint32_t)loss.sentmap.bytes_in_flight, 20, 225.0));
+    ack_bbr_unit_pkt(&cc, &loss, many + 20, 20, 225.0, 325.0, 1, 21, NULL);
+    ok(b->full_bw_reached && b->state == QUICLY_BBR_STATE_DRAIN);
+    ok(cc.cwnd_exiting_slow_start != 0 && cc.exit_slow_start_at != INT64_MAX);
+    uint64_t exit_longterm = b->inflight_longterm;
+    uint32_t exit_cwnd = cc.cwnd_exiting_slow_start;
+    int64_t exit_at = cc.exit_slow_start_at;
+    /* now late-ACK PN 1 from round 1: must NOT revert round 2's STARTUP exit */
+    ack_bbr_unit_pkt(&cc, &loss, many + 1, 1, 11.0, 336.0, 1, 21, NULL);
+    ok(cc.num_loss_episodes_undone == 1);
+    ok(b->full_bw_reached && b->state != QUICLY_BBR_STATE_STARTUP);
+    ok(b->inflight_longterm <= exit_longterm);
+    ok(cc.cwnd_exiting_slow_start == exit_cwnd && cc.exit_slow_start_at == exit_at);
 }
 
 static void test_rtt_filters_growth_and_probe_rtt(void)

@@ -54,8 +54,7 @@ static void acked(quicly_loss_t *loss, uint64_t pn, size_t epoch)
     ok(quicly_loss_on_packet_acked(loss, pn) == 0);
     ok(quicly_sentmap_update(&loss->sentmap, &iter, QUICLY_SENTMAP_EVENT_ACKED) == 0);
 
-    quicly_loss_on_ack_received(loss, pn, UINT64_MAX, pn + 1, epoch, now, sent_at, 0,
-                                QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING);
+    quicly_loss_on_ack_received(loss, pn, UINT64_MAX, pn + 1, epoch, now, sent_at, 0, QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING);
 }
 
 static void test_time_detection(void)
@@ -672,30 +671,85 @@ static void test_persistent_congestion(void)
     ok(num_persistent_congestion == 0);
     quicly_loss_dispose(&loss);
 
-    /* an ACK block covering an expired lost packet clears expired_loss; blocks outside [start, head) preserve it */
+    /* an ACK block covering only a prefix of expired losses preserves the unacknowledged lost suffix */
     init_persistent_congestion_test(&loss);
     send_ack_eliciting(&loss, 1, QUICLY_EPOCH_1RTT, 11);
-    for (uint64_t pn = 2; pn <= 36; ++pn)
+    send_ack_eliciting(&loss, 2, QUICLY_EPOCH_1RTT, 12);
+    for (uint64_t pn = 3; pn <= 36; ++pn)
         send_ack_eliciting(&loss, pn, QUICLY_EPOCH_1RTT, 500 + (double)pn);
     now = 600;
     quicly_sentmap_iter_t iter;
     ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
     ok(quicly_sentmap_get(&iter)->packet_number == 1);
-    /* lose pn 1 first so it can expire on the next init_sentmap_iter */
+    /* lose pn 1 and pn 2 so both expire on the next init_sentmap_iter */
     acked(&loss, 36, QUICLY_EPOCH_1RTT);
     ok(quicly_loss_detect_loss(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 1, on_loss_detected) == 0);
     send_ack_eliciting(&loss, 37, QUICLY_EPOCH_1RTT, 610);
     now = 620;
     ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
     uint64_t head_pn = quicly_sentmap_get(&iter)->packet_number;
-    ok(head_pn > 1 && loss.persistent_congestion.expired_loss_start_pn == 1);
-    /* ACK block strictly before expired_loss_start_pn or at/above head_pn preserves expired_loss */
-    quicly_loss_on_ack_block(&loss, 0, 0, head_pn);
-    quicly_loss_on_ack_block(&loss, head_pn, head_pn + 1, head_pn);
-    ok(loss.persistent_congestion.expired_loss_start_at != INFINITY);
-    /* ACK block intersecting [expired_loss_start_pn, head_pn) clears expired_loss */
-    quicly_loss_on_ack_block(&loss, 1, 1, head_pn);
-    ok(loss.persistent_congestion.expired_loss_start_at == INFINITY);
+    ok(head_pn > 2 && loss.persistent_congestion.expired_lost.count >= 2);
+    /* ACK block strictly before expired losses preserves all of them */
+    ok(quicly_loss_on_ack_block(&loss, 0, 0) == 0);
+    ok(loss.persistent_congestion.expired_lost.count >= 2);
+    /* partial ACK for pn 1 removes pn 1 but preserves the lost suffix starting at pn 2 */
+    ok(quicly_loss_on_ack_block(&loss, 1, 1) == 0);
+    ok(loss.persistent_congestion.expired_lost.count >= 1 && loss.persistent_congestion.expired_lost.entries[0].packet_number == 2);
+    /* persistent congestion from preserved suffix pn 2 (t=12) to lost pn 37 (t=610) is still detected */
+    send_ack_eliciting(&loss, 40, QUICLY_EPOCH_1RTT, 625);
+    now = 630;
+    acked(&loss, 40, QUICLY_EPOCH_1RTT);
+    detect_loss_after_ack(&loss);
+    ok(num_persistent_congestion == 1);
+    quicly_loss_dispose(&loss);
+
+    /* lost packets evicted behind an in-flight head packet are retained for persistent congestion */
+    init_persistent_congestion_test(&loss);
+    send_ack_eliciting(&loss, 1, QUICLY_EPOCH_INITIAL, 10);
+    send_ack_eliciting(&loss, 2, QUICLY_EPOCH_1RTT, 11);
+    for (uint64_t pn = 3; pn <= 36; ++pn)
+        send_ack_eliciting(&loss, pn, QUICLY_EPOCH_1RTT, 500 + (double)pn);
+    now = 600;
+    /* ACK 1-RTT pn 36 without touching Initial pn 1, so pn 1 stays in-flight while 1-RTT pn 2 is lost */
+    acked(&loss, 36, QUICLY_EPOCH_1RTT);
+    ok(quicly_loss_detect_loss(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 0, on_loss_detected) == 0);
+    send_ack_eliciting(&loss, 37, QUICLY_EPOCH_1RTT, 610);
+    now = 620;
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
+    /* pn 1 stayed at head (in-flight), while lost pn 2 expired behind it and was preserved */
+    ok(quicly_sentmap_get(&iter)->packet_number == 1);
+    ok(loss.persistent_congestion.expired_lost.count >= 1 && loss.persistent_congestion.expired_lost.entries[0].packet_number == 2);
+    /* ACK pn 1, then lose pn 37 (t=610): persistent congestion from expired pn 2 (t=11) to pn 37 IS detected */
+    acked(&loss, 1, QUICLY_EPOCH_INITIAL);
+    send_ack_eliciting(&loss, 40, QUICLY_EPOCH_1RTT, 625);
+    now = 630;
+    acked(&loss, 40, QUICLY_EPOCH_1RTT);
+    detect_loss_after_ack(&loss);
+    ok(num_persistent_congestion == 1);
+    quicly_loss_dispose(&loss);
+
+    /* a late ACK for a packet evicted above an in-flight sentmap head is recorded in acked_packets and breaks PC */
+    init_persistent_congestion_test(&loss);
+    send_ack_eliciting(&loss, 1, QUICLY_EPOCH_INITIAL, 10);
+    send_ack_eliciting(&loss, 2, QUICLY_EPOCH_1RTT, 11);
+    send_ack_eliciting(&loss, 3, QUICLY_EPOCH_1RTT, 12);
+    for (uint64_t pn = 4; pn <= 36; ++pn)
+        send_ack_eliciting(&loss, pn, QUICLY_EPOCH_1RTT, 500 + (double)pn);
+    now = 600;
+    acked(&loss, 36, QUICLY_EPOCH_1RTT);
+    ok(quicly_loss_detect_loss(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 0, on_loss_detected) == 0);
+    send_ack_eliciting(&loss, 37, QUICLY_EPOCH_1RTT, 610);
+    now = 620;
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, now, quicly_spec_context.transport_params.max_ack_delay, 0) == 0);
+    ok(quicly_sentmap_get(&iter)->packet_number == 1);
+    /* late-ACK evicted pn 3 (> head pn 1) and ACK head pn 1 -> separates pn 2 from pn 4..37 */
+    ok(quicly_loss_on_ack_block(&loss, 3, 3) == 0);
+    acked(&loss, 1, QUICLY_EPOCH_INITIAL);
+    send_ack_eliciting(&loss, 40, QUICLY_EPOCH_1RTT, 625);
+    now = 630;
+    acked(&loss, 40, QUICLY_EPOCH_1RTT);
+    detect_loss_after_ack(&loss);
+    ok(num_persistent_congestion == 0);
     quicly_loss_dispose(&loss);
 }
 

@@ -165,6 +165,8 @@ typedef struct st_quicly_cc_bbr_t {
     unsigned ack_cwnd_limited : 1;
     unsigned ack_undone : 1;
     unsigned undo_was_in_startup : 1;
+    unsigned last_lost_in_undo_epoch : 1;
+    unsigned undo_counted_episode : 1;
 } quicly_cc_bbr_t;
 
 const char *quicly_bbr_state_name(quicly_bbr_state_t state);
