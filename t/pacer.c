@@ -157,10 +157,38 @@ static void test_fast(void)
                        });
 }
 
+static void test_one_msec_burst(void)
+{
+    quicly_pacer_t pacer;
+    quicly_pacer_reset(&pacer);
+
+    /* Even at a sub-packet rate, a full packet can depart. Its debt carries across ticks. */
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 100, 700, mtu, 1) == mtu);
+    quicly_pacer_consume_window(&pacer, mtu);
+    ok(quicly_pacer_can_send_at_with_burst_limit(&pacer, 700, mtu, 1) == 101);
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 100, 700, mtu, 1) == 0);
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 101, 700, mtu, 1) == mtu);
+    quicly_pacer_consume_window(&pacer, mtu);
+    ok(quicly_pacer_can_send_at_with_burst_limit(&pacer, 700, mtu, 1) == 103);
+
+    /* After idle, allow one millisecond at the new rate, rounded up to whole packets. */
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 200, 4000, mtu, 1) == 4 * mtu);
+    quicly_pacer_consume_window(&pacer, 4 * mtu);
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 201, 4000, mtu, 1) == 3 * mtu);
+
+    /* Changing the burst policy preserves outstanding debt and the default wakeup schedule. */
+    ok(quicly_pacer_get_window(&pacer, 300, mtu, mtu) == 10 * mtu);
+    quicly_pacer_consume_window(&pacer, 10 * mtu);
+    ok(quicly_pacer_can_send_at_with_burst_limit(&pacer, mtu, mtu, 1) == 310);
+    ok(quicly_pacer_get_window_with_burst_limit(&pacer, 302, mtu, mtu, 1) == 0);
+    ok(quicly_pacer_can_send_at(&pacer, mtu, mtu) == 302);
+}
+
 void test_pacer(void)
 {
     subtest("calc-rate", test_calc_rate);
     subtest("medium", test_medium);
     subtest("slow", test_slow);
     subtest("fast", test_fast);
+    subtest("one-msec-burst", test_one_msec_burst);
 }

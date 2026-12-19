@@ -32,9 +32,12 @@ extern "C" {
 #endif
 
 /**
- * Simple pacer. The design guarantees that the formula below is met for any given pacer-restricted period:
+ * Simple pacer. The default burst allowance follows this formula for a pacer-restricted period:
  *
  *   flow_rate * duration + 8 * mtu <= bytes_sent < flow_rate * duration + 10 * mtu
+ *
+ * Callers can limit a burst to one millisecond of the current rate, rounded up to a whole packet.
+ * Both modes charge sent bytes to the same balance.
  */
 typedef struct st_quicly_pacer_t {
     /**
@@ -79,10 +82,11 @@ inline void quicly_pacer_reset(quicly_pacer_t *pacer)
     pacer->bytes_sent = 0;
 }
 
-inline int64_t quicly_pacer_can_send_at(quicly_pacer_t *pacer, uint32_t bytes_per_msec, uint16_t mtu)
+static inline int64_t quicly_pacer_can_send_at_with_burst_limit(quicly_pacer_t *pacer, uint32_t bytes_per_msec, uint16_t mtu,
+                                                                int limit_to_one_msec)
 {
     /* return "now" if we have room in current msec */
-    size_t burst_size = QUICLY_PACER_BURST_LOW * mtu + 1;
+    size_t burst_size = limit_to_one_msec ? 0 : QUICLY_PACER_BURST_LOW * mtu + 1;
     size_t burst_credit = burst_size > bytes_per_msec ? burst_size - bytes_per_msec : 0;
     if (pacer->bytes_sent < bytes_per_msec + burst_credit)
         return 0;
@@ -93,17 +97,23 @@ inline int64_t quicly_pacer_can_send_at(quicly_pacer_t *pacer, uint32_t bytes_pe
     return pacer->at + delay;
 }
 
-inline uint64_t quicly_pacer_get_window(quicly_pacer_t *pacer, int64_t now, uint32_t bytes_per_msec, uint16_t mtu)
+inline int64_t quicly_pacer_can_send_at(quicly_pacer_t *pacer, uint32_t bytes_per_msec, uint16_t mtu)
+{
+    return quicly_pacer_can_send_at_with_burst_limit(pacer, bytes_per_msec, mtu, 0);
+}
+
+static inline uint64_t quicly_pacer_get_window_with_burst_limit(quicly_pacer_t *pacer, int64_t now, uint32_t bytes_per_msec,
+                                                                uint16_t mtu, int limit_to_one_msec)
 {
     assert(pacer->at <= now);
 
     /* Determine when it is possible to sent one packet. Return if that is a moment in future. */
-    int64_t can_send_at = quicly_pacer_can_send_at(pacer, bytes_per_msec, mtu);
+    int64_t can_send_at = quicly_pacer_can_send_at_with_burst_limit(pacer, bytes_per_msec, mtu, limit_to_one_msec);
     if (now < can_send_at)
         return 0;
 
     /* Calculate the upper bound of burst window (the size is later rounded up) */
-    size_t burst_window = (QUICLY_PACER_BURST_HIGH - 1) * mtu + 1;
+    uint64_t burst_window = limit_to_one_msec ? 0 : (QUICLY_PACER_BURST_HIGH - 1) * mtu + 1;
     if (burst_window < bytes_per_msec)
         burst_window = bytes_per_msec;
 
@@ -114,13 +124,10 @@ inline uint64_t quicly_pacer_get_window(quicly_pacer_t *pacer, int64_t now, uint
     uint64_t window, delta;
     if (pacer->at != INT64_MIN && pacer->bytes_sent > (delta = (now - pacer->at) * bytes_per_msec)) {
         pacer->bytes_sent -= delta;
-        if (burst_window > pacer->bytes_sent) {
-            window = (burst_window - pacer->bytes_sent + mtu - 1) / mtu;
-            if (window < 2)
-                window = 2;
-        } else {
-            window = 2;
-        }
+        unsigned min_packets = limit_to_one_msec ? 1 : 2;
+        window = burst_window > pacer->bytes_sent ? (burst_window - pacer->bytes_sent + mtu - 1) / mtu : 0;
+        if (window < min_packets)
+            window = min_packets;
     } else {
         pacer->bytes_sent = 0;
         window = (burst_window + mtu - 1) / mtu;
@@ -130,6 +137,11 @@ inline uint64_t quicly_pacer_get_window(quicly_pacer_t *pacer, int64_t now, uint
     pacer->at = now;
 
     return window;
+}
+
+inline uint64_t quicly_pacer_get_window(quicly_pacer_t *pacer, int64_t now, uint32_t bytes_per_msec, uint16_t mtu)
+{
+    return quicly_pacer_get_window_with_burst_limit(pacer, now, bytes_per_msec, mtu, 0);
 }
 
 inline void quicly_pacer_consume_window(quicly_pacer_t *pacer, size_t delta)
