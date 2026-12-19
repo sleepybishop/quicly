@@ -346,6 +346,7 @@ static void test_ecn_regressions(void)
         loss.sentmap.bytes_in_flight = 1000;
         ack_bbr_unit_pkt(&cc, &loss, packets + 3, 3, 303, 403, 0, 4, NULL);
         ok(b->ecn_cwnd == UINT64_MAX && b->ecn_bw == UINT64_MAX && b->full_bw_reached);
+        ok(quicly_bbr_has_congestion_history(b));
 
         ok(quicly_bbr_packet_sent(&cc, packets + 4, 1000, 1000, 4, 404));
         loss.sentmap.bytes_in_flight = 1000;
@@ -1100,6 +1101,27 @@ static void test_detector_persistent_congestion_undo(void)
 
 static void test_probe_rtt_floor_refresh(void)
 {
+    /* A late first RTT starts the timer. Matching that minimum within timestamp rounding refreshes it. */
+    {
+        quicly_cc_t cc;
+        quicly_loss_t loss;
+        init_bbr_unit(&cc, &loss, 20);
+        quicly_cc_bbr_t *b = &cc.state.bbr;
+        for (unsigned i = 0; i < 3; ++i) {
+            uint64_t now = 5100 + i * 4000;
+            quicly_bbr_packet_t packet;
+            ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, i, now - 20));
+            quicly_bbr_begin_ack(&cc, now);
+            quicly_bbr_packet_acked(&cc, &packet, i, now - 20, now);
+            b->rtt_sample_valid = 1;
+            b->ack_rtt = 20 * MS + i;
+            cc.type->cc_on_acked(&cc, &loss, 1200, i, 0, 0, i + 1, now, 1200, NULL);
+            ok(!b->probe_rtt_expired && b->state != QUICLY_BBR_STATE_PROBE_RTT);
+            ok(b->probe_rtt_min_stamp == (i == 2 ? 9100 : now) * MS);
+            ok(b->min_rtt == 20 * MS);
+        }
+    }
+
     /* for a 20ms floor and 1200-byte MTU, tolerance is 1ms at 100 kB/s and 0.5ms at 2.4 MB/s */
     static const struct {
         uint64_t bw;
@@ -1146,7 +1168,8 @@ static void test_probe_rtt_floor_refresh(void)
     b->full_bw_reached = 1;
     b->state = QUICLY_BBR_STATE_PROBE_BW_CRUISE;
     b->min_rtt = b->probe_rtt_min_delay = 20 * MS;
-    b->max_bw = b->bw = 100000;
+    b->max_bw = b->bw = 300000;
+    b->bdp = 6000; /* Keep the Reno probe threshold beyond these two rounds. */
     quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
     quicly_bbr_packet_t pkts[2];
     ok(quicly_bbr_packet_sent(&cc, pkts, 1200, 1200, 0, 4879));
@@ -1197,6 +1220,8 @@ static void test_probe_bw_refill_after_loss(void)
         ack_bbr_unit_pkt(&cc, &loss, &packet, 0, 50, 150, 0, 1, cases[i].condition == first_ce ? &marked : NULL);
         ok(b->rounds_since_probe_up == cases[i].prior_rounds + 1);
         ok(b->state == (cases[i].expect_refill ? QUICLY_BBR_STATE_PROBE_BW_REFILL : QUICLY_BBR_STATE_PROBE_BW_CRUISE));
+        if (!cases[i].expect_refill)
+            ok(quicly_bbr_pacing_rate(&cc) == (cases[i].condition == fresh || cases[i].condition == unbounded ? 1000 : 990));
     }
 }
 
@@ -1232,6 +1257,44 @@ static void test_probe_bw_up_pacing_at_rtt_floor(void)
         uint32_t rate = quicly_bbr_pacing_rate(&cc), target = cases[i].target_bytes_per_ms;
         ok(b->state == QUICLY_BBR_STATE_PROBE_BW_UP && rate >= target * 98 / 100 && rate <= target);
     }
+
+    /* At 4.8 MB/s a millisecond holds four packets. Allow their serialization before backing off. */
+    b->bw = b->max_bw = 4800000;
+    quicly_bbr_wf_update(&b->max_bw_filter, b->bw, 0);
+    b->rtt_floor_stamp = b->cycle_stamp;
+    for (unsigned i = 0; i < 2; ++i) {
+        double sent_at = 600 + 110 * i, now = sent_at + (i == 0 ? 100.75 : 101);
+        quicly_bbr_packet_t packet;
+        ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, 5 + i, sent_at));
+        quicly_bbr_begin_ack(&cc, now);
+        quicly_bbr_packet_acked(&cc, &packet, 5 + i, sent_at, now);
+        b->rtt_sample_valid = 1;
+        quicly_bbr_update_rtt(&cc, (float)(now - sent_at), sent_at, now);
+        cc.type->cc_on_acked(&cc, &loss, 1200, 5 + i, 0, 0, 6 + i, (int64_t)now, 1200, NULL);
+        ok(quicly_bbr_pacing_rate(&cc) == (i == 0 ? 5940 : 4752));
+    }
+}
+
+static void test_probe_bw_small_pipe(void)
+{
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    init_bbr_unit(&cc, &loss, 1);
+    quicly_cc_bbr_t *b = &cc.state.bbr;
+    b->full_bw_reached = 1;
+    b->state = QUICLY_BBR_STATE_PROBE_BW_DOWN;
+    b->ack_phase = QUICLY_BBR_ACK_PHASE_PROBE_STOPPING;
+    b->min_rtt = b->probe_rtt_min_delay = MS;
+    b->cycle_stamp = MS;
+    b->bw_probe_wait = QUICLY_BBR_SECONDS;
+    b->next_round_delivered = 1200;
+    quicly_bbr_packet_t packet;
+    ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, 0, 1));
+    ack_bbr_unit_pkt(&cc, &loss, &packet, 0, 1, 3, 0, 1, NULL);
+    ok(b->bdp < b->mtu && b->ack_phase == QUICLY_BBR_ACK_PHASE_PROBE_STOPPING && b->cycle_count == 0);
+    ok(quicly_bbr_packet_sent(&cc, &packet, 1200, 1200, 1, 3));
+    ack_bbr_unit_pkt(&cc, &loss, &packet, 1, 3, 5, 0, 2, NULL);
+    ok(b->cycle_count == 1 && b->state == QUICLY_BBR_STATE_PROBE_BW_REFILL);
 }
 
 static void test_probe_bw_queue_targets(void)
@@ -1564,5 +1627,6 @@ void test_bbr(void)
     subtest("probe-rtt-floor-refresh", test_probe_rtt_floor_refresh);
     subtest("probe-bw-refill-after-loss", test_probe_bw_refill_after_loss);
     subtest("probe-bw-up-pacing-at-rtt-floor", test_probe_bw_up_pacing_at_rtt_floor);
+    subtest("probe-bw-small-pipe", test_probe_bw_small_pipe);
     subtest("probe-bw-queue-targets", test_probe_bw_queue_targets);
 }

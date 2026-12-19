@@ -159,6 +159,18 @@ static void test_bbr_native(void)
     ok(client->egress.cc.type == &quicly_cc_type_bbr);
     ok(client->egress.cc.state.bbr.start_pn == client->egress.packet_number);
     ok(client->egress.loss.persistent_congestion.enabled == 1);
+
+    /* After a CE episode, only a batch beyond the rounded send quantum restores the normal burst allowance. */
+    quicly_cc_bbr_t *model = &client->egress.cc.state.bbr;
+    model->full_bw_reached = 1;
+    model->send_quantum = 2 * model->mtu;
+    model->extra_acked = model->send_quantum + model->mtu;
+    ok(!limit_pacer_burst_to_one_msec(client));
+    model->ecn_recovery_end = 1;
+    ok(limit_pacer_burst_to_one_msec(client));
+    ++model->extra_acked;
+    ok(!limit_pacer_burst_to_one_msec(client));
+
     ok(quicly_set_cc(client, &quicly_cc_type_cubic) == 1);
     ok(client->egress.loss.persistent_congestion.enabled == 0);
 

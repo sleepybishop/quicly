@@ -965,8 +965,8 @@ static void test_persistent_congestion_ack_history(void)
     detect_loss_after_ack(&loss);
     ok(num_persistent_congestion == 1 && loss.persistent_congestion.reports.count == 1);
     /* in-order ACKs above the active report stay on the fast path without adding acked_packets ranges */
-    send_ack_eliciting(&loss, 9, QUICLY_EPOCH_1RTT, 921);
-    now = 931;
+    /* Keep the RTT sample at 10 ms so the next second spans a full sentmap expiration window. */
+    send_ack_eliciting(&loss, 9, QUICLY_EPOCH_1RTT, 1990);
     send_non_ack_eliciting_packets(&loss, 10, 45, 2000);
     now = 2000;
     acked(&loss, 9, QUICLY_EPOCH_1RTT);

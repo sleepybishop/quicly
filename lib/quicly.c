@@ -2238,6 +2238,8 @@ static void configure_bbr(quicly_conn_t *conn)
         return;
     quicly_bbr_configure(&conn->egress.cc, conn->egress.max_udp_payload_size, conn->egress.loss.rtt.smoothed,
                          conn->egress.packet_number, conn->stash.now_double);
+    /* Draw independent probe timing from the connection's random source so a seeded run is reproducible. */
+    conn->super.ctx->tls->random_bytes(&conn->egress.cc.state.bbr.rng, sizeof(conn->egress.cc.state.bbr.rng));
     if (conn->egress.loss.persistent_congestion.first_rtt_sample_pn != UINT64_MAX &&
         conn->egress.loss.persistent_congestion.first_rtt_sample_pn <= conn->egress.packet_number)
         quicly_loss_reset_persistent_congestion(&conn->egress.loss, conn->egress.packet_number);
@@ -3987,9 +3989,12 @@ static int is_point5rtt_with_no_handshake_data_to_send(quicly_conn_t *conn)
 
 static int limit_pacer_burst_to_one_msec(const quicly_conn_t *conn)
 {
-    /* after loss bounds BBR's inflight model, large bursts add queue delay to its bandwidth probes */
-    return conn->egress.cc.type == &quicly_cc_type_bbr && conn->egress.cc.state.bbr.full_bw_reached &&
-           conn->egress.cc.state.bbr.inflight_longterm != UINT64_MAX;
+    if (conn->egress.cc.type != &quicly_cc_type_bbr)
+        return 0;
+    const quicly_cc_bbr_t *b = &conn->egress.cc.state.bbr;
+    /* Limit bursts after congestion, but retain the normal catch-up allowance when ACKs arrive in batches
+     * larger than a send quantum plus packet rounding. */
+    return b->full_bw_reached && quicly_bbr_has_congestion_history(b) && b->extra_acked <= b->send_quantum + b->mtu;
 }
 
 static int64_t pacer_can_send_at(quicly_conn_t *conn)

@@ -172,11 +172,12 @@ static inline void bbr_reset_full_bw(quicly_cc_bbr_t *b)
     b->full_bw_now = 0;
 }
 
-static uint64_t bbr_calc_pacing_interval(uint64_t current, uint64_t bw, uint64_t ecn_bw, uint64_t gain_h, int allow_increase)
+static uint64_t bbr_calc_pacing_interval(uint64_t current, uint64_t bw, uint64_t ecn_bw, uint64_t gain_h, int allow_increase,
+                                         unsigned margin_percent)
 {
     if (bw == 0)
         return current;
-    uint64_t interval_m = (QUICLY_BBR_SECONDS << 10) * 100 * 100 / gain_h / bw / (100 - BBR_PACING_MARGIN_PERCENT);
+    uint64_t interval_m = (QUICLY_BBR_SECONDS << 10) * 100 * 100 / gain_h / bw / (100 - margin_percent);
     if (ecn_bw != UINT64_MAX)
         interval_m = bbr_max(interval_m, (QUICLY_BBR_SECONDS << 10) / ecn_bw);
     interval_m = bbr_max(interval_m, 1);
@@ -185,14 +186,23 @@ static uint64_t bbr_calc_pacing_interval(uint64_t current, uint64_t bw, uint64_t
 
 static void bbr_update_pacing_with_gain(quicly_cc_bbr_t *b, uint64_t gain_h)
 {
-    /* a bounded UP probe uses faster pacing only while RTT stays within a quarter packet of the floor */
-    if (b->state == QUICLY_BBR_STATE_PROBE_BW_UP && gain_h > 100 && b->inflight_longterm != UINT64_MAX && b->bw != 0 &&
-        b->rtt_floor_stamp != UINT64_MAX && b->min_rtt != UINT64_MAX && b->rtt_floor_stamp >= b->cycle_stamp &&
-        b->rtt_sample_valid && b->latest_rtt > b->min_rtt &&
-        b->latest_rtt - b->min_rtt > quicly_bbr_muldiv(b->mtu, QUICLY_BBR_SECONDS, b->bw) / 4)
-        gain_h = 100;
-    b->pacing_interval_m =
-        bbr_calc_pacing_interval(b->pacing_interval_m, b->bw, b->ecn_bw, gain_h, b->full_bw_reached || bbr_is_in_probe_bw(b));
+    /* After loss or CE, back off an UP probe when delay rises by more than a quarter packet. At high rates, allow
+     * for the serialization of the other packets released in the same millisecond by the pacer. */
+    if (b->state == QUICLY_BBR_STATE_PROBE_BW_UP && gain_h > 100 && quicly_bbr_has_congestion_history(b) && b->bw != 0 &&
+        b->rtt_floor_stamp != UINT64_MAX && b->rtt_floor_stamp >= b->cycle_stamp && b->rtt_sample_valid &&
+        b->latest_rtt > b->min_rtt) {
+        uint64_t packet_time = quicly_bbr_muldiv(b->mtu, QUICLY_BBR_SECONDS, b->bw);
+        uint64_t burst_delay = packet_time < QUICLY_BBR_MILLISECONDS ? QUICLY_BBR_MILLISECONDS - packet_time : 0;
+        if (b->latest_rtt - b->min_rtt > burst_delay + packet_time / 4)
+            gain_h = 100;
+    }
+    /* Once the queue drains, cruise at the measured rate for one RTT to avoid leaving the link idle. */
+    unsigned margin = BBR_PACING_MARGIN_PERCENT;
+    if (b->state == QUICLY_BBR_STATE_PROBE_BW_CRUISE && !b->idle_restart && b->ecn_cwnd == UINT64_MAX &&
+        bbr_has_recent_rtt_floor(b, 1))
+        margin = 0;
+    b->pacing_interval_m = bbr_calc_pacing_interval(b->pacing_interval_m, b->bw, b->ecn_bw, gain_h,
+                                                    b->full_bw_reached || bbr_is_in_probe_bw(b), margin);
     size_t quantum = 64 * 1024;
     if (b->pacing_interval_m != 0)
         quantum = (size_t)bbr_min(quantum, (QUICLY_BBR_MILLISECONDS << 10) / b->pacing_interval_m);
@@ -599,7 +609,9 @@ static int bbr_is_time_to_probe_bw(quicly_cc_bbr_t *b, uint64_t ts)
     /* after loss has bounded the flight, two low-delay rounds suffice to try another probe */
     if (b->inflight_longterm != UINT64_MAX && b->ecn_cwnd == UINT64_MAX && bbr_has_recent_rtt_floor(b, 1))
         reno_rounds = bbr_min(reno_rounds, 2);
-    if (ts > b->cycle_stamp + b->bw_probe_wait || b->rounds_since_probe_up >= bbr_min(reno_rounds, 63)) {
+    /* On very small paths the round threshold can be zero. Let STOPPING age the bandwidth filter before refilling. */
+    if (ts > b->cycle_stamp + b->bw_probe_wait ||
+        (b->ack_phase != QUICLY_BBR_ACK_PHASE_PROBE_STOPPING && b->rounds_since_probe_up >= bbr_min(reno_rounds, 63))) {
         bbr_start_probe_bw_refill(b);
         return 1;
     }
@@ -695,7 +707,7 @@ static int bbr_arm_probe_rtt_timer(quicly_cc_bbr_t *b, uint64_t ts)
 static void bbr_update_min_rtt_and_probe(quicly_cc_bbr_t *b, uint64_t rtt, uint64_t ts)
 {
     b->probe_rtt_expired =
-        b->probe_rtt_interval != UINT64_MAX && ts > b->probe_rtt_min_stamp && ts - b->probe_rtt_min_stamp > b->probe_rtt_interval;
+        b->min_rtt != UINT64_MAX && ts > b->probe_rtt_min_stamp && ts - b->probe_rtt_min_stamp > b->probe_rtt_interval;
     if (rtt != UINT64_MAX) {
         /* a sample within one packet's serialization time confirms the floor; bound tolerance to 5% on slow links */
         int near_floor =
@@ -707,6 +719,10 @@ static void bbr_update_min_rtt_and_probe(quicly_cc_bbr_t *b, uint64_t rtt, uint6
             b->rtt_floor_stamp = near_floor ? ts : UINT64_MAX;
         } else if (b->bw != 0 && b->min_rtt != UINT64_MAX && rtt >= b->min_rtt && near_floor) {
             b->rtt_floor_stamp = ts;
+            /* An actual repeat of the minimum refreshes ProbeRTT. Converting two timestamps to integer nanoseconds
+             * can give the same interval a one-nanosecond difference. Larger near-floor samples only guide probing. */
+            if (rtt - b->min_rtt <= 1)
+                b->probe_rtt_min_stamp = ts;
         }
     }
     if (b->probe_rtt_min_delay < b->min_rtt ||
@@ -865,7 +881,7 @@ void quicly_bbr_configure(quicly_cc_t *cc, uint16_t mtu, double initial_rtt, uin
         .extra_acked_filter = {.win = BBR_EXTRA_ACKED_FILTERLEN},
         .pending_losses = {.first_pn = -1, .last_pn = -1},
         .next_round_losses = {.first_pn = -1, .last_pn = -1},
-        .rng = now_ns ^ (start_pn << 32) ^ (uintptr_t)cc,
+        .rng = now_ns ^ (start_pn << 32),
         .start_pn = start_pn,
         .initial_cwnd = cc->cwnd,
         .cwnd = cc->cwnd,
@@ -1090,11 +1106,12 @@ uint32_t quicly_bbr_effective_pacing_rate(const quicly_cc_t *cc, uint64_t bytes_
     uint64_t interval = b->pacing_interval_m;
     if (bytes_in_flight == 0 && b->rst.app_limited != 0) {
         if (bbr_is_in_probe_bw(b)) {
-            interval = bbr_calc_pacing_interval(interval, b->bw, b->ecn_bw, 100, 1);
+            interval = bbr_calc_pacing_interval(interval, b->bw, b->ecn_bw, 100, 1, BBR_PACING_MARGIN_PERCENT);
         } else if (b->state == QUICLY_BBR_STATE_PROBE_RTT && b->probe_rtt_done_stamp != UINT64_MAX &&
                    bbr_max(b->event_time, quicly_bbr_time(now)) > b->probe_rtt_done_stamp) {
             interval = bbr_calc_pacing_interval(interval, bbr_min(b->max_bw, b->ecn_bw), b->ecn_bw,
-                                                b->full_bw_reached ? 100 : BBR_STARTUP_PACING_GAIN_H, b->full_bw_reached);
+                                                b->full_bw_reached ? 100 : BBR_STARTUP_PACING_GAIN_H, b->full_bw_reached,
+                                                BBR_PACING_MARGIN_PERCENT);
         }
     }
     return bbr_pacing_rate_from_interval(interval);

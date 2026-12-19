@@ -175,6 +175,13 @@ typedef struct st_quicly_cc_bbr_t {
     unsigned undo_previous_episode_by_ecn : 1;
 } quicly_cc_bbr_t;
 
+/* A loss bound or a previous CE mark calls for more cautious pacing on this path. ECN history outlives the
+ * temporary rate and window caps, and is cleared when the model is reconfigured. */
+static inline int quicly_bbr_has_congestion_history(const quicly_cc_bbr_t *b)
+{
+    return b->inflight_longterm != UINT64_MAX || b->ecn_recovery_end != 0;
+}
+
 const char *quicly_bbr_state_name(quicly_bbr_state_t state);
 const char *quicly_bbr_ack_phase_name(quicly_bbr_ack_phase_t phase);
 uint64_t quicly_bbr_time(double ms);
