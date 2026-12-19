@@ -37,6 +37,8 @@
 
 FILE *quicly_trace_fp;
 
+static const char *sim_seed;
+
 static void sim_random_bytes(void *dst, size_t len)
 {
     static struct {
@@ -51,7 +53,14 @@ static void sim_random_bytes(void *dst, size_t len)
             uint8_t iv[PTLS_AES_IV_SIZE];
         } seed;
 
-        ptls_openssl_random_bytes(&seed, sizeof(seed));
+        if (sim_seed != NULL && *sim_seed != '\0') {
+            uint64_t value = strtoull(sim_seed, NULL, 10);
+            memset(&seed, 0, sizeof(seed));
+            memcpy(seed.key, &value, sizeof(value));
+            memcpy(seed.iv, &value, sizeof(value));
+        } else {
+            ptls_openssl_random_bytes(&seed, sizeof(seed));
+        }
         prng.cipher = ptls_cipher_new(&ptls_openssl_aes128ctr, 1, seed.key);
         assert(prng.cipher != NULL);
         ptls_cipher_init(prng.cipher, seed.iv);
@@ -248,6 +257,8 @@ struct net_endpoint {
     struct net_node super;
     quicly_address_t addr;
     double start_at;
+    quicly_context_t *connect_ctx;
+    struct sockaddr *server_addr;
     /**
      * Models a sender process being descheduled. An arriving packet selected by `probability` starts a blackout lasting `delay`;
      * it and every packet arriving during the blackout are processed together when `resume_at` is reached. Endpoint timers are
@@ -848,8 +859,8 @@ static double net_endpoint_next_run_at(struct net_node *_self)
     if (self->ack_scheduler.resume_at != 0)
         return self->ack_scheduler.resume_at;
 
-    if (now < self->start_at)
-        return self->start_at;
+    if (self->connect_ctx != NULL)
+        return now < self->start_at ? self->start_at : now;
 
     double at = INFINITY;
     for (struct net_endpoint_conn *conn = self->conns; conn->quic != NULL; ++conn) {
@@ -867,8 +878,19 @@ static void net_endpoint_run(struct net_node *_self)
 {
     struct net_endpoint *self = (struct net_endpoint *)_self;
 
-    if (now < self->start_at)
-        return;
+    /* A delayed sender's handshake and congestion-control clocks start when it joins the simulation. */
+    if (self->connect_ctx != NULL) {
+        int ret = quicly_connect(&self->conns[0].quic, self->connect_ctx, "hello.example.com", self->server_addr, &self->addr.sa,
+                                 &next_quic_cid, ptls_iovec_init(NULL, 0), NULL, NULL, NULL);
+        ++next_quic_cid.master_id;
+        assert(ret == 0);
+        quicly_stream_t *stream;
+        ret = quicly_open_stream(self->conns[0].quic, &stream, 1);
+        assert(ret == 0);
+        ret = quicly_stream_sync_sendbuf(stream, 1);
+        assert(ret == 0);
+        self->connect_ctx = NULL;
+    }
 
     if (self->ack_scheduler.resume_at != 0) {
         assert(self->ack_scheduler.resume_at <= now);
@@ -1029,6 +1051,8 @@ static void usage(const char *cmd)
            "                      (default: 0)\n"
            "  -t                  emits trace as well\n"
            "  -h                  print this help\n"
+           "\n"
+           "Set QUICLY_SIM_SEED to a decimal integer for reproducible simulations.\n"
            "\n",
            cmd, quicly_spec_context.egress[0].cc.initcwnd_packets);
 }
@@ -1386,6 +1410,9 @@ int main(int argc, char **argv)
                              .cipher_suites = ptls_openssl_cipher_suites,
                              .certificates = {&cert, 1},
                              .sign_certificate = &cert_signer.super};
+    /* Seed the transport as well as network events so that packet skips and probe timing are reproducible. */
+    if ((sim_seed = getenv("QUICLY_SIM_SEED")) != NULL && *sim_seed != '\0')
+        tlsctx.random_bytes = sim_random_bytes;
     quicly_amend_ptls_context(&tlsctx);
 
     quicly_stream_open_t stream_open = {stream_open_cb};
@@ -1477,15 +1504,8 @@ int main(int argc, char **argv)
             assert(client_index < PTLS_ELEMENTSOF(random_loss_node.loss_ratios));
             random_loss_node.loss_ratios[client_index] = flow_random_loss;
             client_node->start_at = now + flow_start;
-            int ret = quicly_connect(&client_node->conns[0].quic, flow_ctx, "hello.example.com", &server_node.node.addr.sa,
-                                     &client_node->addr.sa, &next_quic_cid, ptls_iovec_init(NULL, 0), NULL, NULL, NULL);
-            ++next_quic_cid.master_id;
-            assert(ret == 0);
-            quicly_stream_t *stream;
-            ret = quicly_open_stream(client_node->conns[0].quic, &stream, 1);
-            assert(ret == 0);
-            ret = quicly_stream_sync_sendbuf(stream, 1);
-            assert(ret == 0);
+            client_node->connect_ctx = flow_ctx;
+            client_node->server_addr = &server_node.node.addr.sa;
             client_node->conns[0].egress = &delay_node->super;
             *node_insert_at++ = &client_node->super;
             ++sender_count;
