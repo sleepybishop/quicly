@@ -3936,6 +3936,7 @@ static void test_lossy_isolated(void)
 }
 
 #include "multipath.h"
+#include "bbr-native.h"
 
 int main(int argc, char **argv)
 {
@@ -4087,6 +4088,26 @@ int main(int argc, char **argv)
     subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
     subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
     subtest("multipath-bidirectional-blackout", test_multipath_bidirectional_blackout);
+    subtest("multipath-requested-probe", test_multipath_requested_probe);
+    subtest("requested-probe-before-application-keys", test_requested_probe_before_application_keys);
+    subtest("bbr", test_bbr);
+
+    /* BBR tests never inspect detached streams; release their buffers with the connection */
+    stream_callbacks.on_destroy = quicly_streambuf_destroy;
+    subtest("bbr-native-accounting", test_bbr_native);
+    subtest("bbr-switch-clock", test_bbr_switch_clock);
+    subtest("bbr-ack-switch", test_bbr_ack_switch);
+    subtest("bbr-ecn-episode-undo", test_bbr_ecn_episode_undo);
+    subtest("bbr-reordered-rounds", test_bbr_reordered_rounds);
+    subtest("bbr-queued-probe-loss", test_bbr_queued_probe_loss);
+    subtest("bbr-first-loss", test_bbr_first_loss);
+    subtest("bbr-switch-send-window", test_bbr_switch_send_window);
+    subtest("bbr-idle-restart", test_bbr_idle_restart);
+    subtest("bbr-blackout", test_bbr_blackout);
+    subtest("bbr-configuration", test_bbr_configuration);
+    subtest("bbr-log-trace", test_bbr_log_trace);
+    subtest("bbr-transport-regressions", test_bbr_transport_regressions);
+    stream_callbacks.on_destroy = on_destroy;
 
     subtest("stats-foreach", test_stats_foreach);
 

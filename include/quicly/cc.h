@@ -298,6 +298,7 @@ typedef struct st_quicly_cc_t {
      * State information specific to the congestion controller implementation.
      */
     union {
+        struct st_quicly_cc_bbr_t *bbr;
         /**
          * State information shared by Reno, Pico, Cubic, and Cuback.
          */
@@ -455,6 +456,12 @@ typedef struct st_quicly_cc_t {
     uint64_t num_prague_reductions;
 } quicly_cc_t;
 
+typedef struct st_quicly_cc_pacing_t {
+    uint32_t bytes_per_msec;
+    int limit_burst;
+    int64_t next_change_at; /* absolute milliseconds, or INT64_MAX */
+} quicly_cc_pacing_t;
+
 struct st_quicly_cc_type_t {
     /**
      * name (e.g., "reno")
@@ -500,18 +507,22 @@ struct st_quicly_cc_type_t {
      * [optional] updates whether the sender is CC-limited
      */
     void (*cc_update_cc_limited)(quicly_cc_t *cc, int cc_limited, int64_t now);
+    /* [optional] releases controller-owned state; cc_switch does not call this on the replaced state */
+    void (*cc_dispose)(quicly_cc_t *cc);
+    /* [optional] rate and burst policy; controllers supplying this require a pacer and must not mutate state */
+    quicly_cc_pacing_t (*cc_get_pacing)(const quicly_cc_t *cc, uint64_t inflight, double now);
 };
 
 /**
  * The type objects for each CC. These can be used for testing the type of each `quicly_cc_t`.
  */
 extern quicly_cc_type_t quicly_cc_type_reno, quicly_cc_type_cubic, quicly_cc_type_cubic_legacy, quicly_cc_type_pico,
-    quicly_cc_type_cuback;
+    quicly_cc_type_cuback, quicly_cc_type_bbr;
 /**
  * The factory methods for each CC.
  */
 extern struct st_quicly_init_cc_t quicly_cc_reno_init, quicly_cc_cubic_init, quicly_cc_cubic_legacy_init, quicly_cc_pico_init,
-    quicly_cc_cuback_init;
+    quicly_cc_cuback_init, quicly_cc_bbr_init;
 
 /**
  * A null-terminated list of all CC types.

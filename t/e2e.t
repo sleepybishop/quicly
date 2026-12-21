@@ -96,6 +96,22 @@ subtest "hello" => sub {
     };
 };
 
+subtest "bbr-transfer" => sub {
+    my $guard = spawn_server("-C", "bbr:10:p", "-e", "$tempdir/bbr-events");
+    my $resp = `$cli -C bbr -p /12000000 127.0.0.1 $port 2> /dev/null`;
+    is $?, 0, "BBR client completed";
+    is length($resp), 12000000, "BBR transferred the complete response";
+    is md5_hex($resp), md5_hex("hello world\n" x 1000000), "BBR response contents match";
+    my $events = slurp_file("$tempdir/bbr-events");
+    like $events, qr/"type":"bbr",.*"event":"ack",.*"sample_bw":[1-9]\d*,"bw":[1-9]\d*,.*"state":"probe_bw_/,
+        "bbr trace logs post-update sample, filtered bw, and probe_bw transition";
+    my @lines = split /\n/, $events;
+    my $mismatches = grep {
+        $lines[$_] =~ /"type":"bbr",.*"time":(\d+),.*"event":"ack"/ && $lines[$_ - 1] !~ /"time":$1,/
+    } 1 .. $#lines;
+    is $mismatches, 0, "bbr ack rows share quicly's clock with preceding ack processing";
+};
+
 subtest "datagram" => sub {
     my $guard = spawn_server("-D");
     my $resp = `$cli -D 127.0.0.1 $port 2> /dev/null`;

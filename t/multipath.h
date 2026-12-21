@@ -1619,7 +1619,7 @@ static void test_multipath_custom_recovery(void)
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
         ps->recovery->cc.cwnd = cwnd;
         ps->recovery->pacer->at = quic_now;
-        ps->recovery->pacer->bytes_sent = (size_t)calc_pacer_send_rate(ps) * 100 + 20 * ps->recovery->max_udp_payload_size;
+        ps->recovery->pacer->bytes_sent = (size_t)get_pacing(ps).bytes_per_msec * 100 + 20 * ps->recovery->max_udp_payload_size;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
         ps->recovery->loss.alarm_at = quic_now;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 1 && multipath_received_length(f.server, stream->stream_id) == 0);
