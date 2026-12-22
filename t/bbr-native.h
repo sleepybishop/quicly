@@ -1329,11 +1329,35 @@ static void test_multipath_requested_probe(void)
 }
 
 static double time_dependent_pacing_drop_at;
+static quicly_conn_t *pacing_stats_conn;
+static unsigned pacing_stats_calls, pacing_stats_depth, stats_clock_calls;
+
+static void stats_reading_now_cb(quicly_now_t *self, double *now)
+{
+    static unsigned depth;
+    ++stats_clock_calls;
+    ok(++depth == 1);
+    if (depth == 1) {
+        quicly_path_stats_t stats;
+        ok(quicly_get_path_stats(pacing_stats_conn, 0, &stats) == 0);
+    }
+    --depth;
+    get_now_cb(self, now);
+}
 
 static quicly_cc_pacing_t time_dependent_get_pacing(const quicly_cc_t *cc, uint64_t inflight, double now)
 {
     (void)cc;
     (void)inflight;
+    if (pacing_stats_conn != NULL) {
+        ++pacing_stats_calls;
+        ok(++pacing_stats_depth == 1);
+        if (pacing_stats_depth == 1) {
+            quicly_path_stats_t stats;
+            ok(quicly_get_path_stats(pacing_stats_conn, 0, &stats) == 0);
+        }
+        --pacing_stats_depth;
+    }
     return (quicly_cc_pacing_t){
         .bytes_per_msec = now < time_dependent_pacing_drop_at ? 2000 : 500,
         .limit_burst = 1,
@@ -1450,9 +1474,6 @@ static void test_bbr_transport_regressions(void)
         transmit(server, client);
     }
     ok(!scheduler_can_send(client));
-    int64_t pace_at = pacer_can_send_at(client->path_spaces[0]);
-    if (pace_at > quic_now)
-        quic_now = pace_at;
     ok(quicly_get_path_stats(client, 0, &pst) == 0 && !pst.cc_limited);
     quicly_free(client);
     quicly_free(server);
@@ -1471,6 +1492,32 @@ static void test_bbr_transport_regressions(void)
     quicly_free(client);
     quicly_free(server);
 
+    /* a drained flight can fill CWND; the next public write must become visible even when send exits early */
+    for (int timeout_first = 0; timeout_first != 2; ++timeout_first) {
+        test_setup_connected_peers(&client, &server);
+        ok(quicly_open_stream(client, &stream, 0) == 0);
+        ok(quicly_streambuf_egress_write(stream, bulk, 15000) == 0);
+        for (size_t i = 0; i < 4 && scheduler_can_send(client); ++i) {
+            num_dgrams = PTLS_ELEMENTSOF(dgrams);
+            ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, dgram_buf, sizeof(dgram_buf)) == 0);
+        }
+        ok(!scheduler_can_send(client));
+        ok(quicly_get_path_stats(client, 0, &pst) == 0 && pst.bytes_in_flight >= pst.cwnd && !pst.cc_limited);
+        ok(quicly_streambuf_egress_write(stream, payload, sizeof(payload)) == 0);
+        if (timeout_first) {
+            (void)quicly_get_first_timeout(client);
+            ok(quicly_get_path_stats(client, 0, &pst) == 0 && pst.cc_limited);
+        }
+        num_dgrams = PTLS_ELEMENTSOF(dgrams);
+        ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, dgram_buf, sizeof(dgram_buf)) == 0);
+        ok(num_dgrams == 0);
+        ok(quicly_get_path_stats(client, 0, &pst) == 0 && pst.cc_limited);
+        ok(quicly_close(client, 0, "done") == 0);
+        ok(quicly_get_path_stats(client, 0, &pst) == 0 && !pst.cc_limited);
+        quicly_free(client);
+        quicly_free(server);
+    }
+
     /* time-dependent cc_get_pacing must see the connection clock in quicly_get_first_timeout */
     quic_ctx = saved;
     quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
@@ -1488,6 +1535,8 @@ static void test_bbr_transport_regressions(void)
     primary->recovery->pacer->bytes_sent = 6000;
     quic_now = base + 5;
     ok(client->stash.lock_count == 0 && isnan(client->stash.now_double));
+    pacing_stats_conn = client;
+    pacing_stats_calls = 0;
     int64_t deadline = quicly_get_first_timeout(client);
     ok(deadline == base + 12);
     ok(client->stash.lock_count == 0 && isnan(client->stash.now_double));
@@ -1495,6 +1544,26 @@ static void test_bbr_transport_regressions(void)
     ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, dgram_buf, sizeof(dgram_buf)) == 0);
     ok(num_dgrams == 0);
     ok(quicly_get_first_timeout(client) == base + 12);
+    ok(pacing_stats_calls != 0);
+    unsigned calls_before_stats = pacing_stats_calls;
+    ok(quicly_get_path_stats(client, 0, &pst) == 0 && pst.cc_limited);
+    ok(pacing_stats_calls == calls_before_stats);
+    quicly_now_t stats_clock = {stats_reading_now_cb};
+    quicly_now_t *saved_clock = client->super.ctx->now;
+    client->super.ctx->now = &stats_clock;
+    stats_clock_calls = 0;
+    ok(quicly_get_path_stats(client, 0, &pst) == 0 && pst.cc_limited);
+    ok(stats_clock_calls == 1);
+    stats_clock_calls = 0;
+    ok(quicly_get_first_timeout(client) == base + 12);
+    ok(stats_clock_calls == 1);
+    stats_clock_calls = 0;
+    num_dgrams = PTLS_ELEMENTSOF(dgrams);
+    ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, dgram_buf, sizeof(dgram_buf)) == 0);
+    ok(num_dgrams == 0 && stats_clock_calls == 1);
+    ok(client->stash.lock_count == 0 && isnan(client->stash.now_double));
+    client->super.ctx->now = saved_clock;
+    pacing_stats_conn = NULL;
     primary->recovery->cc.type = &quicly_cc_type_reno;
 
     /* failed custom CC init in promote_path must not swap or leak the active path address */

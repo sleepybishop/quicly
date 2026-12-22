@@ -292,6 +292,10 @@ typedef struct st_quicly_path_recovery_t {
     quicly_cc_t cc;
     /* pacer state */
     quicly_pacer_t *pacer;
+    /* last transport decision; stats never call the controller or scheduler */
+    int64_t stats_pacer_send_at;
+    int64_t stats_pacer_observed_at;
+    uint8_t stats_has_sendable_data;
     /* egress PN space */
     uint64_t packet_number;
     uint64_t next_pn_to_skip;
@@ -616,6 +620,7 @@ struct st_quicly_conn_t {
          *
          */
         uint8_t lock_count;
+        uint8_t reading_clock;
         uint8_t cc_switched;
         struct {
             /**
@@ -873,7 +878,10 @@ static void lock_now(quicly_conn_t *conn, int is_reentrant)
 {
     if (conn->stash.now == 0) {
         assert(conn->stash.lock_count == 0);
+        assert(!conn->stash.reading_clock);
+        conn->stash.reading_clock = 1;
         conn->super.ctx->now->cb(conn->super.ctx->now, &conn->stash.now_double);
+        conn->stash.reading_clock = 0;
         conn->stash.now = conn->stash.now_double;
     } else {
         assert(is_reentrant && "caller must be reentrant");
@@ -2032,18 +2040,25 @@ static void setup_next_send(quicly_conn_t *conn)
     int is_mp = quicly_is_multipath(conn);
     size_t max_ps = is_mp ? QUICLY_MAX_PATH_SPACES : 1;
     unsigned pref_rank = is_mp && can_send_stream_data ? preferred_path_rank(conn) : 0;
+    uint8_t path_can_send_stream[QUICLY_MAX_PATH_SPACES] = {0};
     for (size_t i = 0; i < max_ps; ++i) {
         quicly_path_space_t *ps = conn->path_spaces[i];
         if (ps == NULL || ps->recovery == NULL)
             continue;
-        int path_can_send_stream =
+        path_can_send_stream[i] =
             can_send_stream_data &&
             (!is_mp || (ps->addrs[0] != NULL && !ps->addrs[0]->abandoned && !ps->addrs[0]->probe_only &&
                         path_is_validated(ps->addrs[0]) && application_path_can_send_data(conn, i, pref_rank)));
-        if (!path_can_send_stream &&
+    }
+    for (size_t i = 0; i < max_ps; ++i) {
+        quicly_path_space_t *ps = conn->path_spaces[i];
+        if (ps == NULL || ps->recovery == NULL)
+            continue;
+        ps->recovery->stats_has_sendable_data = path_can_send_stream[i] && conn->super.remote.address_validation.validated;
+        if (!path_can_send_stream[i] &&
             (!conn->super.remote.address_validation.validated || !path_has_application_backlog(conn, ps, 0)))
             update_ratemeter(conn, ps, 0, 0, 0);
-        exit_cc_limited(conn, ps, path_can_send_stream);
+        exit_cc_limited(conn, ps, path_can_send_stream[i]);
     }
 }
 
@@ -5149,6 +5164,9 @@ static int64_t pacer_can_send_at(quicly_path_space_t *ps)
         if (post_at < at)
             at = post_at;
     }
+    ps->recovery->stats_pacer_send_at = at;
+    if (ps->conn->stash.now != 0)
+        ps->recovery->stats_pacer_observed_at = ps->conn->stash.now;
     if (locked)
         unlock_now(ps->conn);
     return at;
@@ -5291,6 +5309,9 @@ int64_t quicly_get_first_timeout(quicly_conn_t *conn)
     size_t max_ps = is_mp ? PTLS_ELEMENTSOF(conn->path_spaces) : 1;
     int can_return_ack = 0, scheduler_ready = -1, validation_ready = path_validation_ready(conn);
     unsigned preferred_rank = is_mp ? preferred_path_rank(conn) : 0;
+    int send_immediately = 0;
+    /* publish together so policy callbacks inspecting stats see the previous backlog snapshot */
+    uint8_t stats_has_sendable_data[QUICLY_MAX_PATH_SPACES] = {0};
     for (size_t p = 0; p < max_ps; ++p) {
         quicly_path_space_t *ps = conn->path_spaces[p];
         if (ps == NULL)
@@ -5329,16 +5350,24 @@ int64_t quicly_get_first_timeout(quicly_conn_t *conn)
             int can_send_data = -1;
             enum send_work non_stream_work = get_non_stream_send_work(conn, i, preferred_rank, &can_send_data);
             if (non_stream_work == SEND_WORK_IMMEDIATE)
-                return 0;
+                send_immediately = 1;
 
-            if (non_stream_work == SEND_WORK_PACED ||
-                path_can_send_streams(conn, i, preferred_rank, &scheduler_ready, &can_send_data)) {
+            int stream_ready = path_can_send_streams(conn, i, preferred_rank, &scheduler_ready, &can_send_data);
+            stats_has_sendable_data[p] =
+                stream_ready && conn->super.remote.address_validation.validated && !ps->abandon_deferred;
+            if (!send_immediately && (non_stream_work == SEND_WORK_PACED || stream_ready)) {
                 int64_t pacer_at = path_ordinary_send_at(conn, path);
                 if (pacer_at < at)
                     at = pacer_at;
             }
         }
     }
+    for (size_t p = 0; p < PTLS_ELEMENTSOF(conn->path_spaces); ++p)
+        if (conn->path_spaces[p] != NULL && conn->path_spaces[p]->recovery != NULL)
+            conn->path_spaces[p]->recovery->stats_has_sendable_data = stats_has_sendable_data[p];
+    if (send_immediately)
+        return 0;
+
     /* ACKs for unavailable or abandoned paths can still be returned on an eligible path. if none exists, retain the ACK state
      * and wait for the application's eligibility-change wakeup, a recovery deadline, or connection expiration */
     if (can_return_ack && conn->application != NULL && conn->application->one_rtt_writable) {
@@ -7884,6 +7913,11 @@ Exit:
     if (ret == 0) {
         /* update timers, cc and delivery rate estimator states */
         int can_send_stream_data = scheduler_can_send(conn);
+        if (!can_send_stream_data) {
+            for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i)
+                if (conn->path_spaces[i] != NULL && conn->path_spaces[i]->recovery != NULL)
+                    conn->path_spaces[i]->recovery->stats_has_sendable_data = 0;
+        }
         int path_has_stream_data =
             can_send_stream_data && path == send_ps->addrs[0] && !path->abandoned && !path->probe_only && path_is_validated(path) &&
             (!quicly_is_multipath(conn)
@@ -7894,6 +7928,9 @@ Exit:
         update_send_alarm(conn, can_send_stream_data, !path->abandoned && path == send_ps->addrs[0] ? send_ps : NULL);
         update_ratemeter(conn, send_ps, path_can_send_stream, s->num_datagrams == s->max_datagrams,
                          pacer_can_send_at(send_ps) > conn->stash.now);
+        /* ordinary data remains queued even when this send only serviced PTO or maintenance */
+        if (path == send_ps->addrs[0])
+            send_ps->recovery->stats_has_sendable_data = path_has_stream_data && conn->super.remote.address_validation.validated;
         if (!restrict_sending && send_ps->recovery->loss.sentmap.bytes_in_flight >= send_ps->recovery->cc.cwnd) {
             enter_cc_limited(send_ps);
         } else {
@@ -11418,11 +11455,20 @@ int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_st
         return -1;
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
     quicly_path_space_t *ps = path->path_space;
-    int cc_limited = ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd;
-    if (!cc_limited && ps->recovery->pacer != NULL && ps->recovery->pacer->bytes_sent != 0) {
-        lock_now(conn, 1);
-        cc_limited = pacer_can_send_at(ps) > conn->stash.now;
-        unlock_now(conn);
+    int cc_limited = 0;
+    if (conn->super.state < QUICLY_STATE_CLOSING && ps->recovery->stats_has_sendable_data && !path->probe_only &&
+        !path->abandoned && !ps->abandon_deferred) {
+        cc_limited = ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd;
+        if (!cc_limited && ps->recovery->pacer != NULL && ps->recovery->pacer->bytes_sent != 0) {
+            /* a clock callback can inspect stats; nested reads use the last transport clock */
+            double now = conn->stash.now != 0 ? conn->stash.now : ps->recovery->stats_pacer_observed_at;
+            if (conn->stash.now == 0 && !conn->stash.reading_clock) {
+                conn->stash.reading_clock = 1;
+                conn->super.ctx->now->cb(conn->super.ctx->now, &now);
+                conn->stash.reading_clock = 0;
+            }
+            cc_limited = ps->recovery->stats_pacer_send_at > (int64_t)now;
+        }
     }
     *stats = (quicly_path_stats_t){
         .path_index = path_index,
