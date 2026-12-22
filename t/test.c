@@ -2755,6 +2755,8 @@ static void test_cc_limited_drain_and_resume(void)
     }
     ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight >= before.cc.cwnd);
     ok(!scheduler_can_send(client));
+    quicly_path_stats_t path_stats;
+    ok(quicly_get_path_stats(client, 0, &path_stats) == 0 && !path_stats.cc_limited);
 
     /* Drain the flight one ACK at a time. All of it must count toward slow-start growth, including the tail acknowledged
      * after bytes in flight fall below CWND/2. Do not call the client's send path while draining. */

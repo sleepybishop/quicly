@@ -946,6 +946,8 @@ typedef struct st_quicly_path_stats_t {
     uint8_t probe_only : 1;
     uint8_t abandoned : 1;
     uint8_t validated : 1;
+    /* whether queued stream data is congestion- or pacer-limited; pacing uses the last transport decision */
+    uint8_t cc_limited : 1;
 } quicly_path_stats_t;
 
 /* clang-format off */
