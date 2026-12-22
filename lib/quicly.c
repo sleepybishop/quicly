@@ -2987,12 +2987,17 @@ static int path_has_sendable_datagrams(quicly_conn_t *conn, quicly_path_space_t 
     return unbound_datagram_check_path(conn, slot, preferred_rank, -1, 0);
 }
 
+static int path_has_application_backlog(quicly_conn_t *conn, quicly_path_space_t *ps, int stream_ready)
+{
+    /* DATAGRAMs waiting for congestion credit also count as sendable work. */
+    return stream_ready || path_has_sendable_datagrams(conn, ps);
+}
+
 static void update_ratemeter(quicly_conn_t *conn, quicly_path_space_t *ps, int has_sendable_data, int sendbuf_full,
                              int pacer_limited)
 {
-    /* queued DATAGRAMs waiting for CC credit also count as sendable work for CUBIC */
     has_sendable_data =
-        (has_sendable_data || path_has_sendable_datagrams(conn, ps)) && conn->super.remote.address_validation.validated;
+        path_has_application_backlog(conn, ps, has_sendable_data) && conn->super.remote.address_validation.validated;
     int is_cwnd_limited = has_sendable_data && ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd,
         is_ratemeter_limited = has_sendable_data && (sendbuf_full || is_cwnd_limited || pacer_limited);
 
@@ -3037,12 +3042,15 @@ static void enter_cc_limited(quicly_path_space_t *ps)
  */
 static void exit_cc_limited(quicly_conn_t *conn, quicly_path_space_t *ps, int can_send_stream_data)
 {
-    int below_cwnd = ps->recovery->loss.sentmap.bytes_in_flight < ps->recovery->cc.cwnd;
-    int app_limited = below_cwnd && !can_send_stream_data && !path_has_sendable_datagrams(conn, ps);
+    if (ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd)
+        return;
+
+    int check_backlog = ps->recovery->cc.type == &quicly_cc_type_bbr ||
+                        (ps->recovery->cc_limited_end_pn == UINT64_MAX && conn->super.remote.address_validation.validated);
+    int app_limited = check_backlog && !path_has_application_backlog(conn, ps, can_send_stream_data);
     if (ps->recovery->cc.type == &quicly_cc_type_bbr && app_limited)
         quicly_bbr_set_app_limited(&ps->recovery->cc, ps->recovery->loss.sentmap.bytes_in_flight);
-    if (ps->recovery->cc_limited_end_pn == UINT64_MAX && below_cwnd &&
-        (!conn->super.remote.address_validation.validated || app_limited))
+    if (ps->recovery->cc_limited_end_pn == UINT64_MAX && (!conn->super.remote.address_validation.validated || app_limited))
         ps->recovery->cc_limited_end_pn = ps->recovery->packet_number;
 }
 
@@ -3075,7 +3083,8 @@ static void setup_next_send(quicly_conn_t *conn)
         if (ps == NULL || ps->recovery == NULL)
             continue;
         ps->recovery->stats_has_sendable_data = path_can_send_stream[i] && conn->super.remote.address_validation.validated;
-        if (!path_can_send_stream[i] && (!conn->super.remote.address_validation.validated || !path_has_sendable_datagrams(conn, ps)))
+        if (!path_can_send_stream[i] &&
+            (!conn->super.remote.address_validation.validated || !path_has_application_backlog(conn, ps, 0)))
             update_ratemeter(conn, ps, 0, 0, 0);
         exit_cc_limited(conn, ps, path_can_send_stream[i]);
     }
@@ -6994,6 +7003,40 @@ static uint64_t count_abandoned_path_ids(const quicly_conn_t *conn)
     return total;
 }
 
+enum send_work { SEND_WORK_NONE, SEND_WORK_PACED, SEND_WORK_IMMEDIATE, SEND_WORK_RESTART };
+
+static enum send_work get_non_stream_send_work(quicly_conn_t *conn, quicly_path_space_t *ps, size_t path_index,
+                                               unsigned preferred_rank, int *can_send_data, uint64_t abandoned_before)
+{
+    if (path_has_pending_control(conn, path_index) || should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads))
+        return SEND_WORK_PACED;
+    if (conn->super.ctx->datagram_scheduler != NULL) {
+        int ready = should_send_datagram_scheduler(conn, path_index);
+        if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
+            return SEND_WORK_RESTART;
+        if (ready)
+            return SEND_WORK_PACED;
+    }
+    if (should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads)) {
+        *can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
+        if (unbound_datagram_ready_on_path(conn, path_index, preferred_rank, *can_send_data))
+            return SEND_WORK_PACED;
+    }
+    return SEND_WORK_NONE;
+}
+
+static int path_can_send_streams(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank, int *scheduler_ready,
+                                 int *can_send_data)
+{
+    if (*scheduler_ready < 0)
+        *scheduler_ready = scheduler_can_send(conn);
+    if (!*scheduler_ready)
+        return 0;
+    if (*can_send_data < 0)
+        *can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
+    return *can_send_data;
+}
+
 static int path_can_send_pmtud_probe(quicly_conn_t *conn, size_t path_index)
 {
     if (!get_egress_context(conn)->enable_pmtud || !ptls_handshake_is_complete(conn->crypto.tls) || conn->application == NULL ||
@@ -7053,6 +7096,7 @@ Restart:
     uint64_t abandoned_before = conn->super.ctx->datagram_scheduler != NULL ? count_abandoned_path_ids(conn) : 0;
     int can_return_ack = 0, scheduler_ready = -1, validation_ready = path_validation_ready(conn);
     unsigned preferred_rank = is_mp ? preferred_path_rank(conn) : 0;
+    int send_immediately = 0;
     /* publish together so policy callbacks inspecting stats see the previous backlog snapshot */
     uint8_t stats_has_sendable_data[QUICLY_MAX_PATH_SPACES] = {0};
     for (size_t p = 0; p < max_ps; ++p) {
@@ -7091,27 +7135,17 @@ Restart:
             if (path->probe_only || !path_is_validated(path))
                 continue;
             int can_send_data = -1;
-            int has_work =
-                path_has_pending_control(conn, i) || should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads);
-            if (!has_work && conn->super.ctx->datagram_scheduler != NULL) {
-                has_work = should_send_datagram_scheduler(conn, i);
-                if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
-                    goto Restart;
-            }
-            if (!has_work && should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads)) {
-                can_send_data = application_path_can_send_data(conn, i, preferred_rank);
-                has_work = unbound_datagram_ready_on_path(conn, i, preferred_rank, can_send_data);
-            }
-            if (scheduler_ready == -1)
-                scheduler_ready = scheduler_can_send(conn);
-            if (scheduler_ready) {
-                if (can_send_data < 0)
-                    can_send_data = application_path_can_send_data(conn, i, preferred_rank);
-                stats_has_sendable_data[p] =
-                    can_send_data && conn->super.remote.address_validation.validated && !ps->abandon_deferred;
-                has_work = has_work || can_send_data;
-            }
-            if (has_work) {
+            enum send_work non_stream_work =
+                get_non_stream_send_work(conn, ps, i, preferred_rank, &can_send_data, abandoned_before);
+            if (non_stream_work == SEND_WORK_RESTART)
+                goto Restart;
+            if (non_stream_work == SEND_WORK_IMMEDIATE)
+                send_immediately = 1;
+
+            int stream_ready = path_can_send_streams(conn, i, preferred_rank, &scheduler_ready, &can_send_data);
+            stats_has_sendable_data[p] =
+                stream_ready && conn->super.remote.address_validation.validated && !ps->abandon_deferred;
+            if (!send_immediately && (non_stream_work == SEND_WORK_PACED || stream_ready)) {
                 int64_t pacer_at = path_ordinary_send_at(conn, path);
                 if (pacer_at < at)
                     at = pacer_at;
@@ -7121,6 +7155,9 @@ Restart:
     for (size_t p = 0; p < PTLS_ELEMENTSOF(conn->path_spaces); ++p)
         if (conn->path_spaces[p] != NULL && conn->path_spaces[p]->recovery != NULL)
             conn->path_spaces[p]->recovery->stats_has_sendable_data = stats_has_sendable_data[p];
+    if (send_immediately)
+        return 0;
+
     /* ACKs for unavailable or abandoned paths can still be returned on an eligible path. if none exists, retain the ACK state
      * and wait for the application's eligibility-change wakeup, a recovery deadline, or connection expiration */
     if (can_return_ack && conn->application != NULL && conn->application->one_rtt_writable) {
@@ -7332,6 +7369,7 @@ struct st_quicly_send_context_t {
     ssize_t send_window;
     uint64_t send_window_min;
     uint64_t send_window_cap;
+    unsigned restrict_sending : 1;
     /**
      * location where next frame should be written
      */
@@ -7356,7 +7394,6 @@ struct st_quicly_send_context_t {
      * if `conn->egress.send_probe_at` should be recalculated
      */
     unsigned recalc_send_probe_at : 1;
-    unsigned restrict_sending : 1;
     unsigned isolate_pulled_dgram_pkt : 1;
     uint64_t pkt_stream_frames_start;
     uint64_t pkt_dgram_frames_start;
