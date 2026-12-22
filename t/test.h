@@ -73,6 +73,7 @@ void test_flexicast(void);
 void test_flexicast_cc_regressions(void);
 void test_flexicast_crypto(void);
 void test_flexicast_packets(void);
+void test_flexicast_session(void);
 #endif
 
 #endif

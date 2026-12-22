@@ -316,27 +316,92 @@ static void test_flexicast_frames(void)
         ok(quicly_fc_state_frame_capacity(&state) == 0);
     }
 
-    { /* FC_KEY and malformed flow_id / key lengths */
-        quicly_flexicast_key_frame_t key = {.flow_id = make_fc_flow_id(20),
-                                            .sequence = 1073741824,
-                                            .first_packet_number = 16383,
-                                            .key = ptls_iovec_init(key_bytes, sizeof(key_bytes)),
-                                            .algorithm = UINT64_C(0x1301000000000001)};
-        size_t cap = quicly_fc_key_frame_capacity(&key);
-        end = quicly_encode_fc_key_frame(encoded, &key);
-        ok((size_t)(end - encoded) == cap);
-        quicly_flexicast_key_frame_t decoded;
-        src = encoded + 4;
-        ok(quicly_decode_fc_key_frame(&src, end, &decoded) == 0 && src == end);
-        ok(decoded.flow_id.len == key.flow_id.len && memcmp(decoded.flow_id.bytes, key.flow_id.bytes, key.flow_id.len) == 0);
-        ok(decoded.sequence == key.sequence && decoded.first_packet_number == key.first_packet_number);
-        ok(decoded.key.len == key.key.len && memcmp(decoded.key.base, key.key.base, key.key.len) == 0);
-        ok(decoded.algorithm == key.algorithm);
-        for (size_t i = 4; i != cap; ++i) {
+    { /* FC_KEY and malformed flow_id / algorithm / key lengths */
+        uint8_t key48[48];
+        for (size_t i = 0; i != sizeof(key48); ++i)
+            key48[i] = (uint8_t)(0x40 + i);
+        const struct {
+            uint64_t algorithm;
+            size_t hash_len;
+        } valid_suites[] = {{0x1301, 32}, {0x1302, 48}, {0x1303, 32}, {0x1304, 32}};
+        for (size_t s = 0; s != PTLS_ELEMENTSOF(valid_suites); ++s) {
+            quicly_flexicast_key_frame_t key = {.flow_id = make_fc_flow_id(20),
+                                                .sequence = 1073741824 + s,
+                                                .first_packet_number = 16383,
+                                                .key = ptls_iovec_init(key48, valid_suites[s].hash_len),
+                                                .algorithm = valid_suites[s].algorithm};
+            size_t cap = quicly_fc_key_frame_capacity(&key);
+            ok(cap != 0);
+            end = quicly_encode_fc_key_frame(encoded, &key);
+            ok((size_t)(end - encoded) == cap);
+            quicly_flexicast_key_frame_t decoded;
             src = encoded + 4;
-            ok(quicly_decode_fc_key_frame(&src, encoded + i, &decoded) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+            ok(quicly_decode_fc_key_frame(&src, end, &decoded) == 0 && src == end);
+            ok(decoded.flow_id.len == key.flow_id.len && memcmp(decoded.flow_id.bytes, key.flow_id.bytes, key.flow_id.len) == 0);
+            ok(decoded.sequence == key.sequence && decoded.first_packet_number == key.first_packet_number);
+            ok(decoded.key.len == key.key.len && memcmp(decoded.key.base, key.key.base, key.key.len) == 0);
+            ok(decoded.algorithm == key.algorithm);
+            if (s == 0) {
+                for (size_t i = 4; i != cap; ++i) {
+                    src = encoded + 4;
+                    ok(quicly_decode_fc_key_frame(&src, encoded + i, &decoded) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+                }
+            }
         }
 
+        /* invalid or unpermitted algorithms (including non-zero upper 48 bits and CCM_8 0x1305) -> PROTOCOL_VIOLATION */
+        const uint64_t bad_algs[] = {0, 0x1305, 0x1306, UINT64_C(0x0001000000001301), UINT64_C(0x1301000000000001)};
+        for (size_t i = 0; i != PTLS_ELEMENTSOF(bad_algs); ++i) {
+            quicly_flexicast_key_frame_t bad_key = {.flow_id = make_fc_flow_id(4),
+                                                    .sequence = 1,
+                                                    .first_packet_number = 0,
+                                                    .key = ptls_iovec_init(key_bytes, sizeof(key_bytes)),
+                                                    .algorithm = bad_algs[i]};
+            ok(quicly_fc_key_frame_capacity(&bad_key) == 0);
+            /* build wire bytes directly with mismatched key length (16) to verify algorithm check takes precedence */
+            uint8_t wire[64];
+            uint8_t *p = wire;
+            *p++ = 1;
+            *p++ = 0xa0;
+            p = quicly_encodev(p, 1);
+            p = quicly_encodev(p, 0);
+            p = quicly_encodev(p, 16);
+            memset(p, 0x55, 16);
+            p += 16;
+            p = quicly_encode64(p, bad_algs[i]);
+            quicly_flexicast_key_frame_t decoded;
+            src = wire;
+            ok(quicly_decode_fc_key_frame(&src, p, &decoded) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+        }
+
+        /* valid algorithm with mismatched key length -> FRAME_ENCODING_ERROR */
+        const struct {
+            uint64_t algorithm;
+            size_t bad_len;
+        } bad_lens[] = {{0x1301, 0}, {0x1301, 16}, {0x1301, 48}, {0x1302, 32}};
+        for (size_t i = 0; i != PTLS_ELEMENTSOF(bad_lens); ++i) {
+            quicly_flexicast_key_frame_t bad_key = {.flow_id = make_fc_flow_id(4),
+                                                    .sequence = 1,
+                                                    .first_packet_number = 0,
+                                                    .key = ptls_iovec_init(key48, bad_lens[i].bad_len),
+                                                    .algorithm = bad_lens[i].algorithm};
+            ok(quicly_fc_key_frame_capacity(&bad_key) == 0);
+            uint8_t wire[96];
+            uint8_t *p = wire;
+            *p++ = 1;
+            *p++ = 0xa0;
+            p = quicly_encodev(p, 1);
+            p = quicly_encodev(p, 0);
+            p = quicly_encodev(p, bad_lens[i].bad_len);
+            memset(p, 0x55, bad_lens[i].bad_len);
+            p += bad_lens[i].bad_len;
+            p = quicly_encode64(p, bad_lens[i].algorithm);
+            quicly_flexicast_key_frame_t decoded;
+            src = wire;
+            ok(quicly_decode_fc_key_frame(&src, p, &decoded) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+        }
+
+        quicly_flexicast_key_frame_t decoded;
         quicly_flexicast_announce_frame_t bad_ann;
         quicly_flexicast_state_frame_t bad_state;
         for (size_t i = 0; i != 2; ++i) {
@@ -349,8 +414,8 @@ static void test_flexicast_frames(void)
             ok(quicly_decode_fc_key_frame(&src, &bad + 1, &decoded) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
         }
 
-        static const uint8_t oversized_key[] = {1, 0xa0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                                                0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0};
+        static const uint8_t oversized_key[] = {1,    0xa0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                                0xff, 0xff, 0, 0, 0,    0,    0,    0,    0,    0};
         src = oversized_key;
         ok(quicly_decode_fc_key_frame(&src, oversized_key + sizeof(oversized_key), &decoded) ==
            QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);

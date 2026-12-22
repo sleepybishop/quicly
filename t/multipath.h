@@ -847,6 +847,7 @@ typedef struct st_test_dgram_sched_state_t {
     int notify_on_commit;
     int replace_on_commit;
     int clear_on_commit;
+    quicly_stream_t *reset_on_commit;
     size_t commit_bif;
     uint64_t commit_pn;
     uint8_t last_rx[1500];
@@ -1788,6 +1789,15 @@ static void test_multipath_state_isolation(void)
     ok(quicly_set_cc(client, &quicly_cc_type_cubic) && client->path_spaces[1]->recovery->cc.type == &quicly_cc_type_cubic);
 
     quicly_path_space_t *other = client->path_spaces[1];
+    /* rejecting a controller switch on the second path rolls back the first path as well */
+    quicly_cc_type_t custom = quicly_cc_type_cubic;
+    uint32_t cwnd = client->path_spaces[0]->recovery->cc.cwnd;
+    other->recovery->cc.type = &custom;
+    ok(!quicly_set_cc(client, &quicly_cc_type_reno));
+    ok(client->path_spaces[0]->recovery->cc.type == &quicly_cc_type_cubic && client->path_spaces[0]->recovery->cc.cwnd == cwnd);
+    ok(other->recovery->cc.type == &custom);
+    other->recovery->cc.type = &quicly_cc_type_cubic;
+
     ok(quicly_sentmap_prepare(&other->recovery->loss.sentmap, 0, quic_now - 1000, QUICLY_EPOCH_1RTT) == 0);
     quicly_sentmap_commit(&other->recovery->loss.sentmap, 1200, 0);
     other->recovery->packet_number = 2;
@@ -1806,7 +1816,7 @@ static void test_multipath_state_isolation(void)
     size_t min_pkts;
     int restrict_send;
     ok(quicly_loss_on_alarm(&other->recovery->loss, quic_now, client->super.remote.transport_params.max_ack_delay, 1, &min_pkts,
-                            &restrict_send, on_loss_detected, on_persistent_congestion) == 0);
+                            &restrict_send, on_loss_detected) == 0);
     ok(client->super.stats.num_packets.lost == losses_before + 1 && other->recovery->loss.sentmap.bytes_in_flight == 0);
     unlock_now(client);
     free_multipath_regression_peers(client, server, saved);
@@ -1822,13 +1832,24 @@ static void test_multipath_state_isolation(void)
     ok(client->path_spaces[1]->recovery->egress_aead != client->application->cipher.egress.key.aead);
     client->path_spaces[0]->recovery->ecn.state = client->egress.ecn.state = QUICLY_ECN_PROBING;
     client->path_spaces[0]->recovery->packet_number = client->path_spaces[1]->recovery->packet_number = 50;
-    quicly_ack_frame_t ack0 = {.largest_acknowledged = 40, .ecn_counts = {0, 40, 0}}, ack1 = {.largest_acknowledged = 40};
+    quicly_ack_frame_t ack0 = {.largest_acknowledged = 40, .ecn_counts = {0, 38, 2}},
+                       ack1_ecn = {.largest_acknowledged = 40, .ecn_counts = {0, 15, 3}}, ack1 = {.largest_acknowledged = 41};
     quicly_cc_ecn_counts_t counts;
+    quicly_path_stats_t ecn_st0, ecn_st1;
     handle_ecn_feedback(client, client->path_spaces[0], QUICLY_EPOCH_1RTT, &ack0, 1, &counts);
+    ok(quicly_get_path_stats(client, 0, &ecn_st0) == 0 && quicly_get_path_stats(client, 1, &ecn_st1) == 0);
+    ok(ecn_st0.acked_ecn_counts[0] == 0 && ecn_st0.acked_ecn_counts[1] == 38 && ecn_st0.acked_ecn_counts[2] == 2);
+    ok(ecn_st1.acked_ecn_counts[0] == 0 && ecn_st1.acked_ecn_counts[1] == 0 && ecn_st1.acked_ecn_counts[2] == 0);
     client->path_spaces[1]->recovery->ecn.state = QUICLY_ECN_PROBING;
+    handle_ecn_feedback(client, client->path_spaces[1], QUICLY_EPOCH_1RTT, &ack1_ecn, 1, &counts);
+    ok(quicly_get_path_stats(client, 0, &ecn_st0) == 0 && quicly_get_path_stats(client, 1, &ecn_st1) == 0);
+    ok(ecn_st0.acked_ecn_counts[1] == 38 && ecn_st0.acked_ecn_counts[2] == 2);
+    ok(ecn_st1.acked_ecn_counts[0] == 0 && ecn_st1.acked_ecn_counts[1] == 15 && ecn_st1.acked_ecn_counts[2] == 3);
+    ok(client->super.stats.num_packets.acked_ecn_counts[1] == 53 && client->super.stats.num_packets.acked_ecn_counts[2] == 5);
     handle_ecn_feedback(client, client->path_spaces[1], QUICLY_EPOCH_1RTT, &ack1, 0, &counts);
     ok(client->path_spaces[0]->recovery->ecn.state == QUICLY_ECN_ON &&
        client->path_spaces[1]->recovery->ecn.state == QUICLY_ECN_OFF);
+    ok(quicly_get_path_stats(client, 1, &ecn_st1) == 0 && ecn_st1.acked_ecn_counts[1] == 15 && ecn_st1.acked_ecn_counts[2] == 3);
 
     ptls_iovec_t backlog = ptls_iovec_init("queued", 6);
     for (size_t p = 0; p != 2; ++p) {
@@ -2643,7 +2664,7 @@ static void test_multipath_custom_recovery(void)
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
         ps->recovery->cc.cwnd = cwnd;
         ps->recovery->pacer->at = quic_now;
-        ps->recovery->pacer->bytes_sent = (size_t)calc_pacer_send_rate(ps) * 100 + 20 * ps->recovery->max_udp_payload_size;
+        ps->recovery->pacer->bytes_sent = (size_t)get_pacing(ps).bytes_per_msec * 100 + 20 * ps->recovery->max_udp_payload_size;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
         ps->recovery->loss.alarm_at = quic_now;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 1 && multipath_received_length(f.server, stream->stream_id) == 0);
@@ -3550,6 +3571,412 @@ static void test_multipath_abandon_during_send(void)
     }
 
     quic_now = saved_now;
+}
+
+static void test_multipath_bidirectional_blackout(void)
+{
+    quicly_context_t saved = quic_ctx;
+    quic_ctx.egress[0].pacing = 1;
+    int64_t saved_now = quic_now;
+    quicly_conn_t *client, *server;
+    setup_multipath_scheduling_peers(&client, &server, &test_round_robin_path_scheduler);
+    quicly_stream_t *stream, *reverse;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_open_stream(server, &reverse, 0) == 0);
+    uint8_t payload[50000];
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        payload[i] = (uint8_t)(i * 13 + i / 31);
+    ok(quicly_streambuf_egress_write(stream, payload, sizeof(payload)) == 0);
+    ok(quicly_streambuf_egress_write(reverse, payload, sizeof(payload)) == 0);
+    for (size_t i = 0; i < 5000; ++i) {
+        multipath_round(client, server, 0, 0);
+        if (multipath_received_length(server, stream->stream_id) == sizeof(payload) &&
+            multipath_received_length(client, reverse->stream_id) == sizeof(payload))
+            break;
+    }
+    ok(client->path_spaces[0]->recovery->loss.pto_count >= 2);
+    for (int i = 0; i < 2; ++i) {
+        quicly_stream_t *received = quicly_get_stream(i == 0 ? server : client, i == 0 ? stream->stream_id : reverse->stream_id);
+        ptls_iovec_t bytes = received != NULL ? quicly_streambuf_ingress_get(received) : ptls_iovec_init(NULL, 0);
+        ok(bytes.len == sizeof(payload) && memcmp(bytes.base, payload, sizeof(payload)) == 0);
+    }
+    uint64_t before = client->path_spaces[0]->recovery->num_packets.sent;
+    multipath_run(client, server, 5000, 0, 0);
+    ok(client->path_spaces[0]->recovery->num_packets.sent - before <= 20);
+    for (size_t i = 0; i < 20000 && client->path_spaces[0]->recovery->loss.pto_count >= 2; ++i)
+        multipath_round(client, server, -1, -1);
+    ok(client->path_spaces[0]->recovery->loss.pto_count < 2);
+    free_multipath_regression_peers(client, server, saved);
+    quic_now = saved_now;
+}
+
+static int test_status_change_write(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token,
+                                    uint8_t *dst, size_t payload_len)
+{
+    ok(quicly_set_path_status(conn, 0, 1) == 0);
+    return test_dgram_sched_write(sched, conn, path_index, token, dst, payload_len);
+}
+static void test_status_change_commit(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                                      const quicly_datagram_packetized_t *records, size_t num_records)
+{
+    ok(quicly_set_path_status(conn, 0, 0) == 0);
+    test_dgram_sched_commit(sched, conn, path_index, records, num_records);
+}
+static void check_status_update_during_commit(int boundary)
+{
+    static quicly_datagram_scheduler_t dsched = {
+        test_dgram_sched_can_send, test_dgram_sched_peek,       test_status_change_write,      test_status_change_commit,
+        test_dgram_sched_abandon,  test_dgram_sched_count_path, test_dgram_sched_discard_path,
+    };
+    static quicly_receive_datagram_frame_t rx_cb = {test_dgram_sched_rx};
+    quicly_context_t saved = quic_ctx;
+    quic_ctx.max_datagram_frame_payloads = 2;
+    quic_ctx.transport_params.max_datagram_frame_size = 1400;
+    quic_ctx.receive_datagram_frame = &rx_cb;
+    quic_ctx.datagram_scheduler = &dsched;
+    quic_ctx.allow_variable_datagram_sizes = 1;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+    quicly_conn_t *client, *server;
+    (void)setup_multipath_scheduling_peers(&client, &server, &quicly_default_path_scheduler);
+    test_dgram_sched_state_t st = {.owner = client}, rx_st = {.owner = server};
+    *quicly_get_data(client) = &st;
+    *quicly_get_data(server) = &rx_st;
+    /* exercise allocation across the QUIC varint sequence size boundary */
+    if (boundary)
+        client->path_spaces[0]->path_status.sequence = 63;
+    st.q[0][0] = (test_pulled_item_t){.token = 42, .len = quicly_get_datagram_frame_mtu(client, 0), .fill = 0x60};
+    st.count[0] = 1;
+    ok(transmit_multipath(client, server) != 0);
+    ok(st.num_committed == 1);
+    multipath_run(client, server, 200, -1, -1);
+    quicly_path_space_t *tx = client->path_spaces[0], *rx = server->path_spaces[0];
+    ok(tx->path_status.sequence == (boundary ? 64 : 1));
+    ok(rx->peer_status_known && rx->peer_status_seq == tx->path_status.sequence && rx->is_backup == tx->path_status.is_backup);
+    free_multipath_regression_peers(client, server, saved);
+}
+
+static void test_status_update_during_commit(void)
+{
+    check_status_update_during_commit(0);
+    check_status_update_during_commit(1);
+}
+
+/* fill the packet so allocation of a control frame on a later path commits the DATAGRAM; its commit callback queues another
+ * control for path 0, which the current pass has already visited */
+static int cross_slot_write(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token,
+                            uint8_t *dst, size_t payload_len)
+{
+    if (path_index == 1) {
+        ok(quicly_set_path_status(conn, 1, 1) == 0);
+    } else {
+        struct sockaddr_in remote = loopback_addr(12345), local = loopback_addr(54321);
+        ok(quicly_open_path(conn, (struct sockaddr *)&remote, (struct sockaddr *)&local) == QUICLY_ERROR_PACKET_IGNORED);
+    }
+    return test_dgram_sched_write(sched, conn, path_index, token, dst, payload_len);
+}
+
+static void cross_slot_commit(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                              const quicly_datagram_packetized_t *records, size_t num_records)
+{
+    if (path_index == 1)
+        ok(quicly_abandon_path(conn, 0, 123) == 0);
+    else
+        ok(quicly_set_path_status(conn, 0, 1) == 0);
+    test_dgram_sched_commit(sched, conn, path_index, records, num_records);
+}
+
+static void test_cross_slot_controls(void)
+{
+    static quicly_datagram_scheduler_t dsched = {
+        test_dgram_sched_can_send,   test_dgram_sched_peek,         cross_slot_write, cross_slot_commit, test_dgram_sched_abandon,
+        test_dgram_sched_count_path, test_dgram_sched_discard_path,
+    };
+    static quicly_receive_datagram_frame_t rx_cb = {test_dgram_sched_rx};
+    for (size_t path = 0; path != 2; ++path) {
+        quicly_context_t saved = quic_ctx;
+        quic_ctx.max_datagram_frame_payloads = 2;
+        quic_ctx.transport_params.max_datagram_frame_size = 1400;
+        quic_ctx.receive_datagram_frame = &rx_cb;
+        quic_ctx.datagram_scheduler = &dsched;
+        quic_ctx.allow_variable_datagram_sizes = 1;
+        quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+        quicly_conn_t *client, *server;
+        (void)setup_multipath_scheduling_peers(&client, &server, &quicly_default_path_scheduler);
+        test_dgram_sched_state_t st = {.owner = client}, rx_st = {.owner = server};
+        *quicly_get_data(client) = &st;
+        *quicly_get_data(server) = &rx_st;
+        if (path == 0) {
+            /* force PATH_CIDS_BLOCKED on the next unused path */
+            for (size_t p = 2; p < PTLS_ELEMENTSOF(client->path_spaces); ++p) {
+                quicly_path_space_t *ps = client->path_spaces[p];
+                if (ps == NULL)
+                    continue;
+                ps->next_expected_cid_seq = 0;
+                for (size_t c = 0; c < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); ++c) {
+                    ps->remote_cid_set.cids[c].state = QUICLY_REMOTE_CID_UNAVAILABLE;
+                    ps->remote_cid_set.cids[c].cid.len = 0;
+                }
+            }
+        }
+        st.q[path][0] = (test_pulled_item_t){.token = 42, .len = quicly_get_datagram_frame_mtu(client, path), .fill = 0x60};
+        st.count[path] = 1;
+        ok(transmit_multipath(client, server) != 0);
+        ok(st.num_committed == 1);
+        if (path == 1)
+            ok(path_id_is_abandoned(server, 0));
+        else
+            ok(server->path_spaces[0]->is_backup);
+        free_multipath_regression_peers(client, server, saved);
+    }
+}
+
+/* queue a control frame that cannot fit beside the DATAGRAM, forcing allocation to commit it */
+static int close_on_datagram_write(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token,
+                                   uint8_t *dst, size_t payload_len)
+{
+    ok(quicly_set_path_status(conn, 1, 1) == 0);
+    return test_dgram_sched_write(sched, conn, path_index, token, dst, payload_len);
+}
+
+static void close_on_datagram_commit(quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                                     const quicly_datagram_packetized_t *records, size_t num_records)
+{
+    test_dgram_sched_state_t *st = get_test_dgram_sched_state(conn);
+    if (st->reset_on_commit != NULL)
+        quicly_reset_stream(st->reset_on_commit, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1));
+    ok(quicly_close(conn, 0, "done") == 0);
+    test_dgram_sched_commit(sched, conn, path_index, records, num_records);
+}
+
+static quicly_error_t stop_stream_scheduler_on_close(quicly_stream_scheduler_t *sched, quicly_conn_t *conn,
+                                                     quicly_send_context_t *s)
+{
+    quicly_error_t ret = quicly_default_stream_scheduler.do_send(sched, conn, s);
+    if (quicly_get_state(conn) >= QUICLY_STATE_CLOSING) {
+        ok(!quicly_can_send_data(conn, s));
+        if (ret == QUICLY_ERROR_SENDBUF_FULL)
+            return 0;
+    }
+    return ret;
+}
+
+static void test_datagram_commit_close(void)
+{
+    static quicly_datagram_scheduler_t dsched = {
+        test_dgram_sched_can_send, test_dgram_sched_peek,       close_on_datagram_write,       close_on_datagram_commit,
+        test_dgram_sched_abandon,  test_dgram_sched_count_path, test_dgram_sched_discard_path,
+    };
+    static quicly_receive_datagram_frame_t rx_cb = {test_dgram_sched_rx};
+    const struct {
+        size_t controls;
+        int stream, reset, custom_scheduler;
+    } cases[] = {
+        {0},
+        {.stream = 1},
+        {.stream = 1, .reset = 1},
+        {.stream = 1, .reset = 1, .custom_scheduler = 1},
+#if QUICLY_HAVE_FLEXICAST
+        {.controls = 1},
+        {.controls = 80},
+#endif
+    };
+    for (size_t c = 0; c < PTLS_ELEMENTSOF(cases); ++c) {
+        for (int variable = 0; variable != 2; ++variable) {
+            for (size_t capacity = 1; capacity <= 10; capacity += 9) {
+                quicly_context_t saved = quic_ctx;
+                quic_ctx.max_datagram_frame_payloads = 2;
+                quic_ctx.transport_params.max_datagram_frame_size = 1400;
+                quic_ctx.receive_datagram_frame = &rx_cb;
+                quic_ctx.datagram_scheduler = &dsched;
+                quicly_stream_scheduler_t ssched = quicly_default_stream_scheduler;
+                if (cases[c].custom_scheduler) {
+                    ssched.do_send = stop_stream_scheduler_on_close;
+                    quic_ctx.stream_scheduler = &ssched;
+                }
+                quic_ctx.allow_variable_datagram_sizes = variable;
+                quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+#if QUICLY_HAVE_FLEXICAST
+                static quicly_receive_flexicast_frame_t control_cb = {test_receive_flexicast_control};
+                quic_ctx.transport_params.flexicast_support.ipv4 = 1;
+                quic_ctx.receive_flexicast_frame = &control_cb;
+                memset(flexicast_control_received, 0, sizeof(flexicast_control_received));
+#endif
+                quicly_conn_t *client, *server;
+                (void)setup_multipath_scheduling_peers(&client, &server, &quicly_default_path_scheduler);
+                test_dgram_sched_state_t st = {.owner = client}, rx_st = {.owner = server};
+                *quicly_get_data(client) = &st;
+                *quicly_get_data(server) = &rx_st;
+#if QUICLY_HAVE_FLEXICAST
+                /* deliver controls without returning ACKs: close expires and requeues these sentmap entries */
+                for (size_t i = 1; i <= cases[c].controls; ++i) {
+                    quicly_flexicast_state_frame_t frame = {
+                        .flow_id = {.len = 20, .bytes = {0xfc, i}}, .sequence = 1, .action = QUICLY_FLEXICAST_STATE_JOIN};
+                    ok(quicly_flexicast_send_state(client, &frame) == 0);
+                }
+                if (cases[c].controls != 0)
+                    ok(transmit_multipath(client, server) != 0);
+                ok(flexicast_control_received[1] == cases[c].controls);
+                ok(client->super.stats.num_frames_sent.fc_state == cases[c].controls);
+#endif
+                if (cases[c].stream) {
+                    /* allocating the STREAM frame commits the full DATAGRAM after the scheduler pops the stream */
+                    quicly_stream_t *stream;
+                    ok(quicly_open_stream(client, &stream, 0) == 0);
+                    ok(quicly_streambuf_egress_write(stream, "hello", 5) == 0);
+                    if (cases[c].reset)
+                        st.reset_on_commit = stream;
+                }
+                size_t payload_len = quicly_get_datagram_frame_mtu(client, 0);
+                st.q[0][0] = (test_pulled_item_t){.token = 42, .len = payload_len, .fill = 0x60};
+                st.count[0] = 1;
+                uint64_t statuses = client->super.stats.num_frames_sent.path_status;
+                quicly_address_t dest, src;
+                struct iovec datagrams[10];
+                uint8_t storage[15000];
+                size_t num = capacity;
+                ok(quicly_send(client, &dest, &src, datagrams, &num, storage, sizeof(storage)) == 0);
+                ok(quicly_get_state(client) == QUICLY_STATE_CLOSING);
+                ok(num == 1 && st.num_committed == 1 && st.num_abandoned == 0);
+                ok(st.committed[0].packet_index == 0 && st.committed[0].packet_len == datagrams[0].iov_len);
+                ok(client->super.stats.num_frames_sent.path_status == statuses);
+                ok((client->egress.pending_flows & QUICLY_PENDING_FLOW_OTHERS_BIT) != 0);
+                deliver_multipath_datagrams(server, &dest.sa, &src.sa, datagrams, num);
+                ok(rx_st.rx_count == 1 && rx_st.last_rx_len == payload_len && rx_st.last_rx[0] == 0x60);
+                ok(quicly_get_state(server) == QUICLY_STATE_CONNECTED);
+#if QUICLY_HAVE_FLEXICAST
+                ok(flexicast_control_received[1] == cases[c].controls);
+                ok(client->super.stats.num_frames_sent.fc_state == cases[c].controls);
+#endif
+                ok(quicly_get_first_timeout(client) <= quic_now);
+                num = capacity;
+                ok(quicly_send(client, &dest, &src, datagrams, &num, storage, sizeof(storage)) == 0);
+                ok(num != 0);
+                deliver_multipath_datagrams(server, &dest.sa, &src.sa, datagrams, num);
+                ok(quicly_get_state(server) == QUICLY_STATE_DRAINING);
+#if QUICLY_HAVE_FLEXICAST
+                ok(flexicast_control_received[1] == cases[c].controls);
+#endif
+                free_multipath_regression_peers(client, server, saved);
+            }
+        }
+    }
+}
+
+static size_t datagram_notify_eligibility_calls;
+static int count_datagram_notify_eligibility(quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index)
+{
+    ++datagram_notify_eligibility_calls;
+    return 1;
+}
+static void test_datagram_notify_path_eligibility(void)
+{
+    static quicly_datagram_scheduler_t dsched = {
+        test_dgram_sched_can_send, test_dgram_sched_peek,       test_dgram_sched_write,        test_dgram_sched_commit,
+        test_dgram_sched_abandon,  test_dgram_sched_count_path, test_dgram_sched_discard_path,
+    };
+    static quicly_receive_datagram_frame_t rx_cb = {test_dgram_sched_rx};
+    quicly_context_t saved = quic_ctx;
+    quic_ctx.max_datagram_frame_payloads = 2;
+    quic_ctx.transport_params.max_datagram_frame_size = 1400;
+    quic_ctx.receive_datagram_frame = &rx_cb;
+    quic_ctx.datagram_scheduler = &dsched;
+    quic_ctx.allow_variable_datagram_sizes = 1;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+    quicly_conn_t *client, *server;
+    quicly_path_scheduler_t psched = quicly_default_path_scheduler;
+    psched.is_path_eligible = count_datagram_notify_eligibility;
+    (void)setup_multipath_scheduling_peers(&client, &server, &psched);
+    test_dgram_sched_state_t st = {.owner = client}, rx_st = {.owner = server};
+    *quicly_get_data(client) = &st;
+    *quicly_get_data(server) = &rx_st;
+    st.q[0][0] = (test_pulled_item_t){.token = 42, .len = 20, .fill = 0x60};
+    st.count[0] = 1;
+    datagram_notify_eligibility_calls = 0;
+    for (int i = 0; i < 100; ++i)
+        quicly_datagram_scheduler_notify(client, 0);
+    ok(datagram_notify_eligibility_calls == 0);
+    st.count[0] = 0;
+    quicly_datagram_scheduler_notify(client, 0);
+    /* an empty queue can check for sendable DATAGRAMs, but no stream needs a preferred path */
+    ok(datagram_notify_eligibility_calls <= 4);
+    st.count[0] = 1;
+    client->path_spaces[0]->recovery->cc.cwnd = 0;
+    datagram_notify_eligibility_calls = 0;
+    quicly_datagram_scheduler_notify(client, 0);
+    ptls_iovec_t payload = ptls_iovec_init("x", 1);
+    quicly_send_datagram_frames_path(client, 0, &payload, 1);
+    ok(datagram_notify_eligibility_calls == 0);
+    free_multipath_regression_peers(client, server, saved);
+}
+
+static void test_retired_loss_late_ack(void)
+{
+    /* only losses still in the sentmap can be counted as late ACKs; with 36 packets the first two losses have expired by the
+     * second ACK, while with 8 they remain */
+    for (int mode = 0; mode != 4; ++mode) {
+        quicly_context_t saved = quic_ctx;
+        quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+        quic_ctx.egress[0].cc.initcwnd_packets = 100;
+        quicly_conn_t *client, *server;
+        setup_multipath_scheduling_peers(&client, &server, &test_round_robin_path_scheduler);
+        quicly_path_space_t *ps = client->path_spaces[0];
+        quicly_path_recovery_t *rec = ps->recovery;
+        uint64_t pn = rec->packet_number;
+        uint64_t late_acked = client->super.stats.num_packets.late_acked;
+
+        int64_t start = quic_now;
+        unsigned count = mode == 2 ? 8 : 36;
+        for (unsigned i = 0; i < count; ++i) {
+            double sent_at = start + (i < 2 ? i : i < 4 ? 500 : 505);
+            ok(quicly_sentmap_prepare(&rec->loss.sentmap, rec->packet_number++, sent_at, QUICLY_EPOCH_1RTT) == 0);
+            quicly_sentmap_commit(&rec->loss.sentmap, 1000, 0);
+        }
+        rec->last_retransmittable_sent_at[QUICLY_EPOCH_1RTT] = start + 505;
+        rec->loss.rtt.latest = rec->loss.rtt.minimum = rec->loss.rtt.smoothed = 10;
+        rec->loss.rtt.variance = 1;
+        struct st_quicly_handle_payload_state_t state = {.epoch = QUICLY_EPOCH_1RTT, .frame_type = QUICLY_FRAME_TYPE_ACK};
+        for (int pass = 0; pass < 2; ++pass) {
+            int ack_middle = mode && pass;
+            unsigned late_offset = mode == 3 ? 0 : 1;
+            quic_now = start + 510 + 5 * pass;
+            lock_now(client, 0);
+            if (pass == 1) {
+                quicly_sentmap_iter_t iter;
+                ok(quicly_loss_init_sentmap_iter(&rec->loss, &iter, quic_now, client->super.remote.transport_params.max_ack_delay,
+                                                 0) == 0);
+                int found_first_losses = 0;
+                const quicly_sent_packet_t *sent;
+                while ((sent = quicly_sentmap_get(&iter))->packet_number != UINT64_MAX) {
+                    if (sent->packet_number == pn || sent->packet_number == pn + 1)
+                        ++found_first_losses;
+                    quicly_sentmap_skip(&iter);
+                }
+                ok(found_first_losses == (mode == 2 ? 2 : 0));
+            }
+            quicly_ack_frame_t ack = {
+                .largest_acknowledged = pn + (pass ? 5 : 3),
+                .smallest_acknowledged = pn + (ack_middle ? late_offset
+                                               : pass     ? 5
+                                                          : 3),
+                .ack_block_lengths = {1, 1},
+                .gaps = {ack_middle ? 4 - late_offset : 3},
+                .num_gaps = (size_t)ack_middle,
+            };
+            ok(process_ack_frame_core(client, &state, ps->path_id, &ack) == 0);
+            unlock_now(client);
+        }
+        ok(client->super.stats.num_packets.late_acked == late_acked + (mode == 2));
+        ok(rec->cc.cwnd > QUICLY_MIN_CWND * rec->max_udp_payload_size);
+        free_multipath_regression_peers(client, server, saved);
+    }
+}
+
+static void test_datagram_scheduler_regressions(void)
+{
+    subtest("retired-loss-late-ack", test_retired_loss_late_ack);
+    subtest("status-update-during-commit", test_status_update_during_commit);
+    subtest("cross-slot-controls", test_cross_slot_controls);
+    subtest("datagram-notify-eligibility", test_datagram_notify_path_eligibility);
 }
 
 #endif

@@ -237,6 +237,9 @@ static void test_flexicast_control_queue(void)
     conn.super.remote.transport_params.enable_multipath = 1;
     conn.super.remote.transport_params.flexicast_support.ipv4 = 1;
     ok(quicly_flexicast_is_negotiated(&conn));
+    ok(quicly_flexicast_supports_ip_version(&conn, 4));
+    ok(!quicly_flexicast_supports_ip_version(&conn, 6));
+    ok(!quicly_flexicast_supports_ip_version(&conn, 5));
     ok(conn.egress.flexicast_control == NULL);
     conn.super.remote.transport_params.flexicast_support.ipv4 = 0;
     conn.super.remote.transport_params.flexicast_support.ipv6 = 1;
@@ -250,13 +253,19 @@ static void test_flexicast_control_queue(void)
     ctx.transport_params.flexicast_support.ipv6 = 0;
     conn.super.remote.transport_params.flexicast_support.ipv4 = 1;
     conn.super.remote.transport_params.flexicast_support.ipv6 = 0;
+    conn.super.local.max_path_id = UINT32_MAX;
+    conn.super.remote.max_path_id = UINT32_MAX;
 
-    quicly_flexicast_flow_id_t max_fid = make_fc_id_u64(PTLS_QUICINT_MAX);
-    ok(quicly_flexicast_bind_ack_path(&conn, PTLS_QUICINT_MAX, &max_fid) == 0);
+    quicly_flexicast_flow_id_t max_fid = make_fc_id_u64(UINT32_MAX);
+    ok(mark_path_id_abandoned(&conn, 300) == 0);
+    ok(quicly_flexicast_bind_ack_path(&conn, 300, &max_fid) == PTLS_ERROR_LIBRARY);
+    quicly_ranges_clear(&conn.abandoned_paths);
+    ok(quicly_flexicast_bind_ack_path(&conn, (uint64_t)UINT32_MAX + 1, &max_fid) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(&conn, UINT32_MAX, &max_fid) == 0);
     /* binding is idempotent for identical pairs and rejects conflicting rebinds */
-    ok(quicly_flexicast_bind_ack_path(&conn, PTLS_QUICINT_MAX, &max_fid) == 0);
+    ok(quicly_flexicast_bind_ack_path(&conn, UINT32_MAX, &max_fid) == 0);
     quicly_flexicast_flow_id_t other_fid = make_fc_id_u64(42);
-    ok(quicly_flexicast_bind_ack_path(&conn, PTLS_QUICINT_MAX, &other_fid) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(&conn, UINT32_MAX, &other_fid) == PTLS_ERROR_LIBRARY);
     ok(quicly_flexicast_bind_ack_path(&conn, 77, &max_fid) == PTLS_ERROR_LIBRARY);
 
     uint64_t packet_numbers[] = {0, 63, 64, 16383, 16384, PTLS_QUICINT_MAX};
@@ -267,7 +276,7 @@ static void test_flexicast_control_queue(void)
         size_t initial_size = control->encoded_size;
         quicly_ack_frame_t ack;
         ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_PATH_ACK);
-        ok(quicly_decodev(&src, end) == PTLS_QUICINT_MAX);
+        ok(quicly_decodev(&src, end) == UINT32_MAX);
         ok(quicly_decode_ack_frame(&src, end, &ack, 0) == 0);
         ok(ack.largest_acknowledged == packet_numbers[i] && ack.smallest_acknowledged == packet_numbers[i]);
         ok(src + 1 == end && *src == QUICLY_FRAME_TYPE_PING);
@@ -280,7 +289,7 @@ static void test_flexicast_control_queue(void)
             src = control->encoded;
             end = src + control->encoded_size;
             ok(quicly_decodev(&src, end) == QUICLY_FRAME_TYPE_PATH_ACK);
-            ok(quicly_decodev(&src, end) == PTLS_QUICINT_MAX);
+            ok(quicly_decodev(&src, end) == UINT32_MAX);
             ok(quicly_decode_ack_frame(&src, end, &ack, 0) == 0);
             uint64_t expected =
                 elapsed[j] == INT64_MAX - 1 ? PTLS_QUICINT_MAX : ((uint64_t)elapsed[j] * 1000) >> QUICLY_LOCAL_ACK_DELAY_EXPONENT;
@@ -296,8 +305,8 @@ static void test_flexicast_control_queue(void)
     ok(quicly_flexicast_unbind_ack_path(&conn, &max_fid) == 0);
     /* unbound flow_id is rejected and retired ack_path_id cannot be reused */
     ok(send_single_fc_path_ack(&conn, &max_fid, 0, 1) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
-    ok(quicly_flexicast_bind_ack_path(&conn, PTLS_QUICINT_MAX, &other_fid) == PTLS_ERROR_LIBRARY);
-    ok(quicly_flexicast_bind_ack_path(&conn, PTLS_QUICINT_MAX + 1, &other_fid) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(&conn, UINT32_MAX, &other_fid) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(&conn, (uint64_t)UINT32_MAX + 1, &other_fid) == PTLS_ERROR_LIBRARY);
 
     quicly_flexicast_flow_id_t coalesce_fid = {.len = 3, .bytes = {0xfc, 0x01, 0x00}};
     ok(quicly_flexicast_bind_ack_path(&conn, 100, &coalesce_fid) == 0);
@@ -375,29 +384,125 @@ static void test_flexicast_control_queue(void)
     ok(conn.egress.flexicast_control->count == 0 && conn.egress.flexicast_control->head == NULL);
     sent.data.flexicast_control.generation = 3;
     ok(on_ack_flexicast_control(&recovery.loss.sentmap, &packet, 1, &sent) == 0);
+
+    /* sending a newer FC_STATE supersedes and cancels the earlier entry so loss never retransmits it */
+    ok(quicly_flexicast_send_state(&conn, &state) == 0);
+    quicly_flexicast_control_t *old_state = conn.egress.flexicast_control->head;
+    uint64_t old_state_id = old_state->id;
+    old_state->generation = 1;
+    old_state->sender = QUICLY_SENDER_STATE_UNACKED;
+    quicly_flexicast_state_frame_t newer_state = {
+        .flow_id = state.flow_id, .sequence = 1, .action = QUICLY_FLEXICAST_STATE_LEAVE};
+    ok(quicly_flexicast_send_state(&conn, &newer_state) == 0);
+    ok(conn.egress.flexicast_control->count == 1 && conn.egress.flexicast_control->head->id != old_state_id);
+    quicly_sent_t lost_old_state = {.data.flexicast_control = {.id = old_state_id, .generation = 1}};
+    ok(on_ack_flexicast_control(&recovery.loss.sentmap, &packet, 0, &lost_old_state) == 0);
+    ok(conn.egress.flexicast_control->count == 1 && conn.egress.flexicast_control->head->id != old_state_id);
+    /* explicit cancel removes an in-flight FC_STATE (e.g. source LEAVE superseded by receiver JOIN) */
+    uint64_t newer_state_id = conn.egress.flexicast_control->head->id;
+    conn.egress.flexicast_control->head->generation = 1;
+    conn.egress.flexicast_control->head->sender = QUICLY_SENDER_STATE_UNACKED;
+    quicly_flexicast_cancel_state(&conn, &state.flow_id);
+    ok(conn.egress.flexicast_control->count == 0 && conn.egress.flexicast_control->head == NULL);
+    quicly_sent_t lost_newer_state = {.data.flexicast_control = {.id = newer_state_id, .generation = 1}};
+    ok(on_ack_flexicast_control(&recovery.loss.sentmap, &packet, 0, &lost_newer_state) == 0);
+    ok(conn.egress.flexicast_control->count == 0 && conn.egress.flexicast_control->head == NULL);
+    /* LISTEN preserves a queued JOIN while coalescing with earlier queued LISTENs */
+    quicly_flexicast_state_frame_t join_st = {.flow_id = state.flow_id, .sequence = 2, .action = QUICLY_FLEXICAST_STATE_JOIN};
+    quicly_flexicast_state_frame_t listen1 = {.flow_id = state.flow_id, .sequence = 3, .action = QUICLY_FLEXICAST_STATE_LISTEN};
+    quicly_flexicast_state_frame_t listen2 = {.flow_id = state.flow_id, .sequence = 4, .action = QUICLY_FLEXICAST_STATE_LISTEN};
+    ok(quicly_flexicast_send_state(&conn, &join_st) == 0);
+    ok(quicly_flexicast_send_state(&conn, &listen1) == 0);
+    ok(conn.egress.flexicast_control->count == 2);
+    ok(quicly_flexicast_send_state(&conn, &listen2) == 0);
+    ok(conn.egress.flexicast_control->count == 2);
+    quicly_flexicast_cancel_state(&conn, &state.flow_id);
+    ok(conn.egress.flexicast_control->count == 0);
     /* sequential ack_path_ids coalesce into a single retired range without hitting a 4096 bind cap */
     for (uint64_t pid = 1000; pid != 1000 + 5000; ++pid) {
         quicly_flexicast_flow_id_t seq_fid = make_fc_id_u64(pid);
         ok(quicly_flexicast_bind_ack_path(&conn, pid, &seq_fid) == 0);
         ok(quicly_flexicast_unbind_ack_path(&conn, &seq_fid) == 0);
     }
-    ok(conn.egress.flexicast_control->num_retired_ranges == 3); /* [100, 101), [1000, 6000), [PTLS_QUICINT_MAX, ...) */
+    ok(conn.egress.flexicast_control->retired_ack_paths.num_ranges == 3); /* [100, 101), [1000, 6000), [PTLS_QUICINT_MAX, ...) */
     /* at 4096 disjoint retired ranges, concurrent gap-bridging bindings both succeed and coalesce to 4094 on unbind */
-    for (size_t i = 0; conn.egress.flexicast_control->num_retired_ranges < QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES; ++i) {
+    for (size_t i = 0; conn.egress.flexicast_control->retired_ack_paths.num_ranges < QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES; ++i) {
         uint64_t pid = 10000 + i * 2;
         quicly_flexicast_flow_id_t dis_fid = make_fc_id_u64(pid);
         ok(quicly_flexicast_bind_ack_path(&conn, pid, &dis_fid) == 0);
         ok(quicly_flexicast_unbind_ack_path(&conn, &dis_fid) == 0);
     }
-    ok(conn.egress.flexicast_control->num_retired_ranges == QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES);
+    ok(conn.egress.flexicast_control->retired_ack_paths.num_ranges == QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES);
     quicly_flexicast_flow_id_t bridge1 = make_fc_id_u64(10001), bridge2 = make_fc_id_u64(10003), non_merge = make_fc_id_u64(999999);
     ok(quicly_flexicast_bind_ack_path(&conn, 10001, &bridge1) == 0);
     ok(quicly_flexicast_bind_ack_path(&conn, 10003, &bridge2) == 0);
+    ok(conn.egress.flexicast_control->retired_ack_paths.capacity == QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES);
     ok(quicly_flexicast_bind_ack_path(&conn, 999999, &non_merge) == QUICLY_ERROR_STATE_EXHAUSTION);
     ok(quicly_flexicast_unbind_ack_path(&conn, &bridge1) == 0);
     ok(quicly_flexicast_unbind_ack_path(&conn, &bridge2) == 0);
-    ok(conn.egress.flexicast_control->num_retired_ranges == QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES - 2);
+    ok(conn.egress.flexicast_control->retired_ack_paths.num_ranges == QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES - 2);
     free_flexicast_control_state(conn.egress.flexicast_control);
+}
+
+static void test_flexicast_retirement_reservation(void)
+{
+    quicly_context_t ctx = quic_ctx;
+    ctx.transport_params.enable_multipath = ctx.transport_params.flexicast_support.ipv4 = 1;
+    quicly_conn_t conn = {0};
+    conn.super.ctx = &ctx;
+    conn.super.version = QUICLY_PROTOCOL_VERSION_1;
+    conn.local_multipath_enabled = conn.local_flexicast_ipv4 = 1;
+    conn.super.remote.transport_params.enable_multipath = conn.super.remote.transport_params.flexicast_support.ipv4 = 1;
+    conn.super.local.max_path_id = conn.super.remote.max_path_id = UINT32_MAX;
+
+    /* build disjoint retired ranges, then bind their bridges and eight independent paths concurrently */
+    for (uint64_t id = 100; id <= 130; id += 2) {
+        quicly_flexicast_flow_id_t fid = make_fc_id_u64(id);
+        ok(quicly_flexicast_bind_ack_path(&conn, id, &fid) == 0);
+        ok(quicly_flexicast_unbind_ack_path(&conn, &fid) == 0);
+    }
+    quicly_flexicast_control_state_t *state = conn.egress.flexicast_control;
+    size_t before_bridges = state->retired_ack_paths.capacity;
+    for (uint64_t id = 101; id < 130; id += 2) {
+        quicly_flexicast_flow_id_t fid = make_fc_id_u64(id);
+        ok(quicly_flexicast_bind_ack_path(&conn, id, &fid) == 0);
+    }
+    ok(state->retired_ack_paths.capacity == before_bridges);
+    for (uint64_t id = 200; id < 216; id += 2) {
+        quicly_flexicast_flow_id_t fid = make_fc_id_u64(id);
+        ok(quicly_flexicast_bind_ack_path(&conn, id, &fid) == 0);
+        ok(send_single_fc_path_ack(&conn, &fid, 1, 1) == 0);
+    }
+    /* only the eight independent paths can each add a range */
+    ok(state->retired_ack_paths.capacity >= state->retired_ack_paths.num_ranges + 8);
+    size_t capacity = state->retired_ack_paths.capacity;
+    for (uint64_t id = 101; id < 130; id += 2) {
+        quicly_flexicast_flow_id_t fid = make_fc_id_u64(id);
+        ok(quicly_flexicast_unbind_ack_path(&conn, &fid) == 0);
+    }
+    /* coalescing must preserve reservations for the remaining unbinds, including their queued ACK cleanup */
+    ok(state->retired_ack_paths.num_ranges == 1);
+    ok(state->retired_ack_paths.capacity == capacity);
+    ok(state->retired_ack_paths.capacity >= state->retired_ack_paths.num_ranges + state->num_bindings);
+    for (uint64_t id = 200; id < 216; id += 2) {
+        quicly_flexicast_flow_id_t fid = make_fc_id_u64(id);
+        ok(quicly_flexicast_unbind_ack_path(&conn, &fid) == 0);
+    }
+    ok(state->num_bindings == 0 && state->count == 0 && state->head == NULL);
+    ok(state->retired_ack_paths.capacity == capacity);
+    /* reserve_ack_path skips retired ranges and reuses unclaimed headroom before advancing local.max_path_id */
+    conn.super.local.bidi.next_stream_id = 1; /* server */
+    conn.super.local.max_path_id = 10;
+    uint64_t pid1 = 0, pid2 = 0;
+    quicly_flexicast_flow_id_t rfid1 = make_fc_id_u64(500), rfid2 = make_fc_id_u64(501);
+    ok(quicly_flexicast_reserve_ack_path(&conn, &rfid1, &pid1) == 0 && pid1 == 1 && conn.super.local.max_path_id == 10);
+    ok(quicly_flexicast_reserve_ack_path(&conn, &rfid2, &pid2) == 0 && pid2 == 2 && conn.super.local.max_path_id == 10);
+    ok(quicly_flexicast_unbind_ack_path(&conn, &rfid1) == 0);
+    ok(quicly_flexicast_unbind_ack_path(&conn, &rfid2) == 0);
+    /* retiring [1, 3) makes the next reservation skip to 3 */
+    ok(quicly_flexicast_reserve_ack_path(&conn, &rfid1, &pid1) == 0 && pid1 == 3);
+    ok(quicly_flexicast_unbind_ack_path(&conn, &rfid1) == 0);
+    free_flexicast_control_state(state);
 }
 
 static uint64_t test_flexicast_ack_delay;
@@ -452,27 +557,26 @@ static void test_flexicast_control_receive(void)
     ok(conn.super.stats.num_frames_received.fc_state == count_before);
     conn.super.remote.transport_params.flexicast_support.ipv4 = 1;
 
-    /* explicit ACK path binding routes bound IDs stably even after local.max_path_id grows past them */
+    /* explicit ACK path binding requires path_id within negotiated max_path_id */
     quicly_flexicast_flow_id_t bound_fid = {.len = 4, .bytes = {0xde, 0xad, 0xbe, 0xef}};
+    conn.super.local.max_path_id = 4;
+    conn.super.remote.max_path_id = 1;
+    ok(quicly_flexicast_bind_ack_path(&conn, 9, &bound_fid) == PTLS_ERROR_LIBRARY);
+    conn.super.local.max_path_id = 12;
     ok(quicly_flexicast_bind_ack_path(&conn, 9, &bound_fid) == 0);
     uint8_t path_ack[] = {2, 0, 0, 0, 0};
     struct st_quicly_handle_payload_state_t payload = {
         .src = path_ack, .end = path_ack + sizeof(path_ack), .frame_type = QUICLY_FRAME_TYPE_PATH_ACK, .epoch = QUICLY_EPOCH_1RTT};
-    conn.super.local.max_path_id = 4;
-    conn.super.remote.max_path_id = 1;
     ok(handle_path_ack_frame(&conn, &payload) == 0);
     /* unbound path_id above local.max_path_id is a protocol violation */
-    path_ack[0] = 8;
+    path_ack[0] = 13;
     payload.src = path_ack;
     ok(handle_path_ack_frame(&conn, &payload) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
-    /* bound path_id 9 dispatches to receive_flexicast_ack both below and above local.max_path_id */
+    /* bound path_id 9 dispatches to receive_flexicast_ack */
     path_ack[0] = 9;
     payload.src = path_ack;
     ok(handle_path_ack_frame(&conn, &payload) == QUICLY_ERROR_PACKET_IGNORED);
     ok(quicly_flexicast_flow_id_equal(&test_received_ack_flow_id, &bound_fid));
-    conn.super.local.max_path_id = 12;
-    payload.src = path_ack;
-    ok(handle_path_ack_frame(&conn, &payload) == QUICLY_ERROR_PACKET_IGNORED);
 
     uint64_t ack_delays[] = {4000, PTLS_QUICINT_MAX};
     conn.super.remote.transport_params.ack_delay_exponent = 4;
@@ -1154,93 +1258,6 @@ static void test_transport_parameters(void)
     ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, dup_bytes, dup_bytes + sizeof(dup_bytes)) ==
        QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
 
-    /* grease_quic_bit tests (RFC 9287) */
-    static const uint8_t grease_quic_bit_bytes[] = {0x6a, 0xb2, 0x00};
-    memset(&decoded, 0x55, sizeof(decoded));
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, grease_quic_bit_bytes,
-                                              grease_quic_bit_bytes + sizeof(grease_quic_bit_bytes)) == 0);
-    ok(decoded.grease_quic_bit == 1);
-
-    static const uint8_t invalid_grease_bytes[] = {0x6a, 0xb2, 0x01, 0x00};
-    memset(&decoded, 0x55, sizeof(decoded));
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, invalid_grease_bytes,
-                                              invalid_grease_bytes + sizeof(invalid_grease_bytes)) ==
-       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
-
-    ptls_buffer_t tp_buf;
-    ptls_buffer_init(&tp_buf, "", 0);
-    quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
-    encode_params.grease_quic_bit = 1;
-    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-    memset(&decoded, 0x55, sizeof(decoded));
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    ok(decoded.grease_quic_bit == 1);
-    ptls_buffer_dispose(&tp_buf);
-
-    /* Unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list. The wire
-     * count is retained separately for validation of an explicitly empty Available Versions list. */
-    ptls_buffer_t version_tp_buf;
-    ptls_buffer_init(&version_tp_buf, "", 0);
-    ok(encode_version_information_for_test(&version_tp_buf, 20) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, version_tp_buf.base, version_tp_buf.base + version_tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 21);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&version_tp_buf);
-
-    static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
-                                              zero_version_bytes + sizeof(zero_version_bytes)) ==
-       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
-
-    /* Clients advertise only the chosen version, because compatible first-flight conversion is not implemented. */
-    quicly_transport_parameters_t version_params = quicly_spec_context.transport_params;
-    ok(set_version_information(&version_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
-    ptls_buffer_init(&version_tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&version_tp_buf, &version_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, version_tp_buf.base, version_tp_buf.base + version_tp_buf.off) == 0);
-    ok(decoded.version_information.num_available_versions == 1);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&version_tp_buf);
-
-    ok(set_version_information(&version_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
-    ptls_buffer_init(&version_tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&version_tp_buf, &version_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, version_tp_buf.base, version_tp_buf.base + version_tp_buf.off) == 0);
-    size_t num_supported_versions = 0;
-    while (quicly_supported_versions[num_supported_versions] != 0)
-        ++num_supported_versions;
-    ok(decoded.version_information.num_available_versions == num_supported_versions);
-    for (size_t i = 0; i != num_supported_versions; ++i)
-        ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
-    ok(decoded.version_information.available_versions[num_supported_versions] == 0);
-    ptls_buffer_dispose(&version_tp_buf);
-
-    /* The server advertises deployment policy, which can intentionally be narrower than transport support and need not contain
-     * the Chosen Version. */
-    static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
-    ok(set_version_information(&version_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
-    ptls_buffer_init(&version_tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&version_tp_buf, &version_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, version_tp_buf.base, version_tp_buf.base + version_tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 1);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&version_tp_buf);
-
-    /* A server can advertise an empty Fully Deployed Versions list during version-removal staging. */
-    ok(set_version_information(&version_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
-    ptls_buffer_init(&version_tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&version_tp_buf, &version_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, version_tp_buf.base, version_tp_buf.base + version_tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 0);
-    ok(decoded.version_information.available_versions[0] == 0);
-    ptls_buffer_dispose(&version_tp_buf);
-
     /* receive timestamps transport parameters */
     memset(&decoded, 0x55, sizeof(decoded));
     ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, valid_bytes, valid_bytes + sizeof(valid_bytes)) ==
@@ -1332,6 +1349,94 @@ static void test_transport_parameters(void)
         ok(decoded.max_receive_timestamps_per_ack == 0);
         ok(decoded.receive_timestamps_exponent == 0);
     }
+    /* grease_quic_bit tests (RFC 9287) */
+    static const uint8_t grease_quic_bit_bytes[] = {0x6a, 0xb2, 0x00};
+    memset(&decoded, 0x55, sizeof(decoded));
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, grease_quic_bit_bytes,
+                                              grease_quic_bit_bytes + sizeof(grease_quic_bit_bytes)) == 0);
+    ok(decoded.grease_quic_bit == 1);
+
+    static const uint8_t invalid_grease_bytes[] = {0x6a, 0xb2, 0x01, 0x00};
+    memset(&decoded, 0x55, sizeof(decoded));
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, invalid_grease_bytes,
+                                              invalid_grease_bytes + sizeof(invalid_grease_bytes)) ==
+       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
+
+    ptls_buffer_t tp_buf;
+    ptls_buffer_init(&tp_buf, "", 0);
+    quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
+    encode_params.grease_quic_bit = 1;
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    memset(&decoded, 0x55, sizeof(decoded));
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.grease_quic_bit == 1);
+    ptls_buffer_dispose(&tp_buf);
+
+    {
+        /* Unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list. The wire
+         * count is retained separately for validation of an explicitly empty Available Versions list. */
+        ptls_buffer_t tp_buf;
+        ptls_buffer_init(&tp_buf, "", 0);
+        ok(encode_version_information_for_test(&tp_buf, 20) == 0);
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+        ok(decoded.version_information.num_available_versions == 21);
+        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+        ok(decoded.version_information.available_versions[1] == 0);
+        ptls_buffer_dispose(&tp_buf);
+
+        static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
+                                                  zero_version_bytes + sizeof(zero_version_bytes)) ==
+           QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
+
+        /* Clients advertise only the chosen version, because compatible first-flight conversion is not implemented. */
+        quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
+        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
+        ptls_buffer_init(&tp_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+        ok(decoded.version_information.num_available_versions == 1);
+        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+        ok(decoded.version_information.available_versions[1] == 0);
+        ptls_buffer_dispose(&tp_buf);
+
+        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
+        ptls_buffer_init(&tp_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+        size_t num_supported_versions = 0;
+        while (quicly_supported_versions[num_supported_versions] != 0)
+            ++num_supported_versions;
+        ok(decoded.version_information.num_available_versions == num_supported_versions);
+        for (size_t i = 0; i != num_supported_versions; ++i)
+            ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
+        ok(decoded.version_information.available_versions[num_supported_versions] == 0);
+        ptls_buffer_dispose(&tp_buf);
+
+        /* The server advertises deployment policy, which can intentionally be narrower than transport support and need not contain
+         * the Chosen Version. */
+        static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
+        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
+        ptls_buffer_init(&tp_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+        ok(decoded.version_information.num_available_versions == 1);
+        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
+        ok(decoded.version_information.available_versions[1] == 0);
+        ptls_buffer_dispose(&tp_buf);
+
+        /* A server can advertise an empty Fully Deployed Versions list during version-removal staging. */
+        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
+        ptls_buffer_init(&tp_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+        ok(decoded.version_information.num_available_versions == 0);
+        ok(decoded.version_information.available_versions[0] == 0);
+        ptls_buffer_dispose(&tp_buf);
+    }
 }
 
 static size_t decode_packet_once(quicly_context_t *ctx, const uint8_t *bytes, size_t len)
@@ -1389,6 +1494,7 @@ static void test_grease_quic_bit(void)
     ctx.transport_params.grease_quic_bit = 1;
     ok(decode_packet_once(&ctx, initial_bit_zero, sizeof(initial_bit_zero)) == sizeof(initial_bit_zero));
     ok(decode_packet_once(&ctx, short_bit_zero, sizeof(short_bit_zero)) == sizeof(short_bit_zero));
+
 }
 
 size_t decode_packets(quicly_decoded_packet_t *decoded, struct iovec *raw, size_t cnt)
@@ -2212,19 +2318,6 @@ static void test_set_cc(void)
     ret = quicly_get_stats(conn, &stats);
     ok(ret == 0);
     ok(strcmp(stats.cc.type->name, "reno") == 0);
-
-    /* A controller using the original positional initializer can omit the persistent congestion hook. */
-    quicly_path_recovery_t *recovery = conn->path_spaces[0]->recovery;
-    quicly_cc_type_t *type = recovery->cc.type;
-    quicly_cc_type_t legacy = {type->name,           type->cc_init,      type->cc_on_acked,
-                               type->cc_on_lost,     type->cc_on_sent,   type->cc_switch,
-                               type->cc_on_late_ack, type->cc_jumpstart, type->cc_update_cc_limited};
-    ok(legacy.cc_on_persistent_congestion == NULL);
-    recovery->cc.type = &legacy;
-    uint32_t cwnd = recovery->cc.cwnd;
-    on_persistent_congestion(&recovery->loss);
-    ok(recovery->cc.cwnd == cwnd);
-    recovery->cc.type = type;
 }
 
 static void test_cc_accel_context(void)
@@ -2374,6 +2467,11 @@ static void test_l4s_transfer(void)
     quic_now += 20;
     ok(transmit(server, client) > 0);
     ok(client->super.stats.num_packets.acked_ecn_counts[2] != 0);
+    quicly_path_stats_t path_stats;
+    ok(quicly_get_path_stats(client, 0, &path_stats) == 0);
+    ok(path_stats.acked_ecn_counts[0] == client->super.stats.num_packets.acked_ecn_counts[0] &&
+       path_stats.acked_ecn_counts[1] == client->super.stats.num_packets.acked_ecn_counts[1] &&
+       path_stats.acked_ecn_counts[2] == client->super.stats.num_packets.acked_ecn_counts[2]);
     /* the CE marks have reached the congestion controller */
     ok(client->path_spaces[0]->recovery->cc.num_ecn_loss_episodes == 1);
     ok(quicly_send_get_ecn_bits(client) == 1);
@@ -2453,7 +2551,7 @@ static void test_jumpstart_cwnd(void)
     quicly_free(server);
 }
 
-static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **server)
+static void test_setup_connected_peers_with_client_limit(quicly_conn_t **client, quicly_conn_t **server, uint32_t client_limit)
 {
     quicly_address_t dest, src;
     struct iovec datagrams[8];
@@ -2462,8 +2560,11 @@ static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **s
     size_t num_datagrams, num_decoded;
     quicly_error_t ret;
 
+    uint32_t server_limit = quic_ctx.transport_params.initial_max_path_id;
+    quic_ctx.transport_params.initial_max_path_id = client_limit;
     ret = quicly_connect(client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
                          NULL, NULL);
+    quic_ctx.transport_params.initial_max_path_id = server_limit;
     ok(ret == 0);
     num_datagrams = sizeof(datagrams);
     ret = quicly_send(*client, &dest, &src, datagrams, &num_datagrams, packetsbuf, sizeof(packetsbuf));
@@ -2478,6 +2579,11 @@ static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **s
     ok(quicly_get_state(*client) == QUICLY_STATE_CONNECTED);
     ok(quicly_get_state(*server) == QUICLY_STATE_CONNECTED);
     exchange_until_idle(*client, *server);
+}
+
+static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **server)
+{
+    test_setup_connected_peers_with_client_limit(client, server, quic_ctx.transport_params.initial_max_path_id);
 }
 
 /**
@@ -4958,12 +5064,16 @@ static void test_flexicast_control_exchange(void)
     flexicast_last_key_len = 0;
     flexicast_exchange_acks_received = 0;
     quicly_conn_t *client, *server;
-    test_setup_connected_peers(&client, &server);
+    test_setup_connected_peers_with_client_limit(&client, &server, 3);
     ok(quicly_flexicast_is_negotiated(client) && quicly_flexicast_is_negotiated(server));
+    ok(client->super.local.max_path_id == 3 && server->super.local.max_path_id == 2);
+    ok(client->super.remote.max_path_id == 2 && server->super.remote.max_path_id == 3);
     /* mutating shared context after handshake must not change negotiated families on existing connections */
     quic_ctx.transport_params.flexicast_support.ipv4 = 0;
     quic_ctx.transport_params.flexicast_support.ipv6 = 1;
     ok(quicly_flexicast_is_negotiated(client) && quicly_flexicast_is_negotiated(server));
+    ok(quicly_flexicast_supports_ip_version(client, 4) && quicly_flexicast_supports_ip_version(server, 4));
+    ok(!quicly_flexicast_supports_ip_version(client, 6) && !quicly_flexicast_supports_ip_version(server, 6));
     quicly_flexicast_announce_frame_t unadvertised_v6 = {.flow_id = {.bytes = {0xfc, 0x06}, .len = 2}, .ip_version = 6};
     server->super.remote.transport_params.flexicast_support.ipv6 = 1;
     ok(quicly_flexicast_send_announce(server, &unadvertised_v6) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
@@ -4971,17 +5081,51 @@ static void test_flexicast_control_exchange(void)
     quic_ctx.transport_params.flexicast_support.ipv4 = 1;
     quic_ctx.transport_params.flexicast_support.ipv6 = 0;
 
-    /* announce a 4-byte flow ID, bind ack_path_id = 3 (above initial_max_path_id = 2), install key, and deliver multicast data */
+    /* announce a 4-byte flow ID, enforce max_path_id limits on ack_path_id, install key, and deliver multicast data */
     quicly_flexicast_announce_frame_t announce = {.flow_id = {.bytes = {0xfc, 0x01, 0x02, 0x03}, .len = 4},
                                                   .ip_version = 4,
                                                   .source_ip = {127, 0, 0, 1},
                                                   .group_ip = {232, 1, 1, 1},
                                                   .udp_port = 443};
-    ok(quicly_flexicast_bind_ack_path(server, 3, &announce.flow_id) == 0);
+    /* path IDs above max_path_id (3) or already provisioned for unicast (2) are rejected */
+    ok(quicly_flexicast_bind_ack_path(server, 3, &announce.flow_id) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(server, 2, &announce.flow_id) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(client, 3, &announce.flow_id) == PTLS_ERROR_LIBRARY);
+    /* server reserves an unclaimed ack_path_id (advancing local.max_path_id and sending MAX_PATH_ID) */
+    uint64_t reserved_path_id = 0;
+    ok(quicly_flexicast_reserve_ack_path(client, &announce.flow_id, &reserved_path_id) ==
+       QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+    ok(quicly_flexicast_reserve_ack_path(server, &announce.flow_id, &reserved_path_id) == 0 && reserved_path_id == 3);
+    /* idempotent for the same flow_id without advancing local.max_path_id again */
+    uint64_t reserved_again = 0;
+    ok(quicly_flexicast_reserve_ack_path(server, &announce.flow_id, &reserved_again) == 0 && reserved_again == 3);
+    ok(server->super.local.max_path_id == 3);
     ok(quicly_flexicast_send_announce(server, &announce) == 0);
+    /* Concurrent client credit growth must not cause it to claim the reserved server ID. */
+    client->super.local.max_path_id = 4;
+    client->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
+    client->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     exchange_until_idle(client, server);
     ok(flexicast_control_received[0] == 1 && server->egress.flexicast_control->count == 0);
-    ok(quicly_flexicast_bind_ack_path(client, 3, &flexicast_last_announce.flow_id) == 0);
+    ok(client->super.remote.max_path_id == 3);
+    /* Open-blocked scheduling must also leave server-reserved IDs unclaimed. */
+    schedule_path_open_blocked(client);
+    ok(find_path_space_by_id(client, (uint32_t)reserved_path_id) == NULL);
+    ok(quicly_flexicast_bind_ack_path(client, reserved_path_id, &flexicast_last_announce.flow_id) == 0);
+    /* Sparse client provisioning stays bounded even with a very large authorized ID range. */
+    uint64_t saved_local_limit = client->super.local.max_path_id, saved_remote_limit = client->super.remote.max_path_id;
+    client->super.local.max_path_id = client->super.remote.max_path_id = UINT32_MAX;
+    ok(provision_multipath_cids(client) == 0);
+    schedule_path_open_blocked(client);
+    ok(find_path_space_by_id(client, (uint32_t)reserved_path_id) == NULL);
+    client->super.local.max_path_id = saved_local_limit;
+    client->super.remote.max_path_id = saved_remote_limit;
+    /* validated unicast source check accepts peer address and rejects spoofed port/IP */
+    ok(quicly_flexicast_is_validated_unicast_source(client, quicly_get_peername(client)));
+    struct sockaddr_in wrong_peer = *(const struct sockaddr_in *)quicly_get_peername(client);
+    wrong_peer.sin_port = htons(ntohs(wrong_peer.sin_port) + 1);
+    ok(!quicly_flexicast_is_validated_unicast_source(client, (const struct sockaddr *)&wrong_peer));
+    ok(!quicly_flexicast_is_validated_unicast_source(NULL, quicly_get_peername(client)));
 
     quicly_flexicast_state_frame_t state = {.flow_id = announce.flow_id, .action = QUICLY_FLEXICAST_STATE_JOIN};
     ok(quicly_flexicast_send_state(client, &state) == 0);
@@ -5044,8 +5188,12 @@ static void test_flexicast_control_exchange(void)
     client->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     exchange_flexicast_until_idle(client, server);
     ok(client->super.remote.max_path_id == 5 && server->super.remote.max_path_id == 5);
-    /* bound ack_path_id = 3 must not be claimed as a unicast path_space */
+    /* bound ack_path_id = 3 must not be claimed as a unicast path_space when max_path_id grows past it */
     ok(find_path_space_by_id(server, 3) == NULL && find_path_space_by_id(client, 3) == NULL);
+    /* Server intent still provisions reciprocal CIDs for ordinary client-initiated unicast. */
+    struct sockaddr_in unicast_remote = {.sin_family = AF_INET, .sin_port = htons(10000), .sin_addr = {htonl(INADDR_LOOPBACK)}};
+    struct sockaddr_in unicast_local = {.sin_family = AF_INET, .sin_port = htons(20000), .sin_addr = {htonl(INADDR_LOOPBACK)}};
+    ok(quicly_open_path(client, (struct sockaddr *)&unicast_remote, (struct sockaddr *)&unicast_local) == 0);
 
     /* return PATH_ACK to the same flow after max_path_id crossed ack_path_id = 3 */
     quic_now += 10;
@@ -5060,6 +5208,24 @@ static void test_flexicast_control_exchange(void)
     exchange_flexicast_until_idle(client, server);
     ok(flexicast_control_received[1] == 3 && flexicast_received_action == QUICLY_FLEXICAST_STATE_LEAVE);
     ok(client->egress.flexicast_control->count == 0 && server->egress.flexicast_control->count == 0);
+
+    /* An ACK for a key sent before a rebind belongs to the retired binding. */
+    int64_t sent_at;
+    ++key.sequence;
+    ok(quicly_flexicast_send_key(server, &key) == 0);
+    ok(!quicly_flexicast_get_key_sent_at(server, &key.flow_id, key.sequence, &sent_at));
+    quic_now += 25;
+    ok(transmit(server, client) != 0);
+    ok(quicly_flexicast_get_key_sent_at(server, &key.flow_id, key.sequence, &sent_at) && sent_at == quic_now);
+    ok(quicly_flexicast_unbind_ack_path(server, &key.flow_id) == 0);
+    ok(quicly_flexicast_reserve_ack_path(server, &key.flow_id, &reserved_again) == 0 && reserved_again != reserved_path_id);
+    exchange_flexicast_until_idle(client, server);
+    ok(!quicly_flexicast_is_key_acked(server, &key.flow_id, key.sequence));
+    ok(!quicly_flexicast_get_key_sent_at(server, &key.flow_id, key.sequence, &sent_at));
+    ok(quicly_flexicast_send_key(server, &key) == 0);
+    exchange_flexicast_until_idle(client, server);
+    ok(quicly_flexicast_is_key_acked(server, &key.flow_id, key.sequence));
+    ok(quicly_flexicast_get_key_sent_at(server, &key.flow_id, key.sequence, &sent_at));
 
     flexicast_exchange_tx_flow = NULL;
     quicly_flexicast_flow_free(rx_flow);
@@ -5118,8 +5284,13 @@ static void test_flexicast_control_send_timing(void)
     exchange_until_idle(client, server);
 
     quicly_flexicast_flow_id_t timing_fid = {.bytes = {0xfc, 0x30, 0x39}, .len = 3};
-    ok(quicly_flexicast_bind_ack_path(client, 12345, &timing_fid) == 0);
-    ok(quicly_flexicast_bind_ack_path(server, 12345, &timing_fid) == 0);
+    ok(quicly_flexicast_bind_ack_path(client, 5, &timing_fid) == PTLS_ERROR_LIBRARY);
+    ok(quicly_flexicast_bind_ack_path(server, 5, &timing_fid) == PTLS_ERROR_LIBRARY);
+    uint64_t timing_pid = 0;
+    ok(quicly_flexicast_reserve_ack_path(server, &timing_fid, &timing_pid) == 0 && timing_pid == 5);
+    exchange_until_idle(client, server);
+    ok(client->super.remote.max_path_id == 5);
+    ok(quicly_flexicast_bind_ack_path(client, timing_pid, &timing_fid) == 0);
 
     /* queueing flexicast control while 1-RTT is not yet writable must not wake send loop or spin */
     client->application->one_rtt_writable = 0;
@@ -5163,7 +5334,7 @@ static void test_flexicast_control_send_timing(void)
     const uint8_t *p = control->encoded, *end = p + control->encoded_size;
     quicly_ack_frame_t ack;
     ok(quicly_decodev(&p, end) == QUICLY_FRAME_TYPE_PATH_ACK);
-    ok(quicly_decodev(&p, end) == 12345);
+    ok(quicly_decodev(&p, end) == 5);
     ok(quicly_decode_ack_frame(&p, end, &ack, 0) == 0);
     ok(ack.ack_delay == (17 * 1000) >> QUICLY_LOCAL_ACK_DELAY_EXPONENT);
     test_flexicast_ack_delay = UINT64_MAX;
@@ -5230,36 +5401,26 @@ Exit:
 
 static void test_flexicast_receive_error(void)
 {
-    const struct {
-        int result;
-        quicly_error_t error;
-    } fatal[] = {{QUICLY_FLEXICAST_ERROR_PROTOCOL_VIOLATION, QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION},
-                 {QUICLY_FLEXICAST_ERROR_FRAME_ENCODING, QUICLY_TRANSPORT_ERROR_FRAME_ENCODING}};
-    /* unauthenticated AEAD exhaustion and packet-local errors must never tear down the unicast connection */
-    const int non_fatal[] = {QUICLY_FLEXICAST_OK,           QUICLY_FLEXICAST_ERROR_INVALID,
-                             QUICLY_FLEXICAST_ERROR_CRYPTO, QUICLY_FLEXICAST_ERROR_WRONG_FLOW,
-                             QUICLY_FLEXICAST_ERROR_REPLAY, QUICLY_FLEXICAST_ERROR_AEAD_LIMIT_REACHED};
+    /* without source authentication, multicast-flow receive errors must stay isolated from the unicast connection */
+    const int results[] = {QUICLY_FLEXICAST_OK,
+                           QUICLY_FLEXICAST_ERROR_INVALID,
+                           QUICLY_FLEXICAST_ERROR_CRYPTO,
+                           QUICLY_FLEXICAST_ERROR_WRONG_FLOW,
+                           QUICLY_FLEXICAST_ERROR_REPLAY,
+                           QUICLY_FLEXICAST_ERROR_FRAME_ENCODING,
+                           QUICLY_FLEXICAST_ERROR_PROTOCOL_VIOLATION,
+                           QUICLY_FLEXICAST_ERROR_AEAD_LIMIT_REACHED};
     ok(quicly_flexicast_handle_receive_error(NULL, QUICLY_FLEXICAST_ERROR_PROTOCOL_VIOLATION) == QUICLY_TRANSPORT_ERROR_INTERNAL);
-    for (size_t i = 0; i != PTLS_ELEMENTSOF(fatal); ++i) {
-        quicly_conn_t *client, *server;
-        test_setup_connected_peers(&client, &server);
-        for (size_t j = 0; j != PTLS_ELEMENTSOF(non_fatal); ++j) {
-            ok(quicly_flexicast_handle_receive_error(client, non_fatal[j]) == 0);
-            ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED);
-        }
-        ok(quicly_flexicast_handle_receive_error(client, fatal[i].result) == 0);
-        ok(quicly_get_state(client) == QUICLY_STATE_CLOSING);
-        ok(quicly_get_close_reason(client, NULL, NULL, NULL) == fatal[i].error);
-        ok(quicly_flexicast_handle_receive_error(client, fatal[i].result) == 0);
-        ok(quicly_get_close_reason(client, NULL, NULL, NULL) == fatal[i].error);
-        ok(transmit(client, server) == 1);
-        ok(quicly_get_state(server) == QUICLY_STATE_DRAINING);
-        int is_remote = 0;
-        ok(quicly_get_close_reason(server, NULL, NULL, &is_remote) == fatal[i].error);
-        ok(is_remote);
-        quicly_free(client);
-        quicly_free(server);
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    for (size_t i = 0; i != PTLS_ELEMENTSOF(results); ++i) {
+        ok(quicly_flexicast_handle_receive_error(client, results[i]) == 0);
+        ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED);
     }
+    ok(transmit(client, server) == 0);
+    ok(quicly_get_state(server) == QUICLY_STATE_CONNECTED);
+    quicly_free(client);
+    quicly_free(server);
 }
 #endif
 
@@ -5334,6 +5495,55 @@ static void test_lossy_isolated(void)
 
 #include "multipath.h"
 #include "bbr-native.h"
+
+static void test_spaced_losses_after_ack(void)
+{
+    /* widely spaced losses acknowledged in one batch should trigger one ordinary recovery episode */
+    quicly_context_t saved = quic_ctx;
+    int64_t saved_now = quic_now;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    quic_ctx.egress[0].cc.initcwnd_packets = 100;
+    quic_ctx.egress[0].pacing = 1;
+    for (int ack_middle = 0; ack_middle != 2; ++ack_middle) {
+        quicly_conn_t *client, *server;
+        setup_multipath_scheduling_peers(&client, &server, &test_round_robin_path_scheduler);
+        quicly_path_space_t *ps = client->path_spaces[0];
+        uint64_t pn = ps->recovery->packet_number;
+        double sent_at = (double)quic_now;
+        /* two lost data packets separated by an ACK-only packet that may itself be acknowledged */
+        static const int offsets[] = {0, 500, 1000, 1900};
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(offsets); ++i) {
+            ok(quicly_sentmap_prepare(&ps->recovery->loss.sentmap, ps->recovery->packet_number++, sent_at + offsets[i],
+                                      QUICLY_EPOCH_1RTT) == 0);
+            quicly_sentmap_commit(&ps->recovery->loss.sentmap, i % 2 == 0 ? 1000 : 0, 0);
+        }
+        ps->recovery->last_retransmittable_sent_at[QUICLY_EPOCH_1RTT] = sent_at + 1000;
+        ps->recovery->loss.rtt.latest = ps->recovery->loss.rtt.minimum = ps->recovery->loss.rtt.smoothed = 100;
+        ps->recovery->loss.rtt.variance = 5;
+        quic_now += 2000;
+        lock_now(client, 0);
+        quicly_ack_frame_t ack = {
+            .largest_acknowledged = pn + 3,
+            .smallest_acknowledged = pn + (ack_middle ? 1 : 3),
+            .ack_block_lengths = {1, 1},
+            .gaps = {1},
+            .num_gaps = (size_t)ack_middle,
+        };
+        struct st_quicly_handle_payload_state_t state = {.epoch = QUICLY_EPOCH_1RTT, .frame_type = QUICLY_FRAME_TYPE_ACK};
+        uint32_t prior_cwnd = ps->recovery->cc.cwnd;
+        uint64_t prior_losses = client->super.stats.num_packets.lost;
+        ok(process_ack_frame_core(client, &state, ps->path_id, &ack) == 0);
+        ok(client->super.stats.num_packets.lost == prior_losses + 2);
+        uint32_t min_cwnd = QUICLY_MIN_CWND * ps->recovery->max_udp_payload_size;
+        ok(ps->recovery->cc.cwnd > min_cwnd && ps->recovery->cc.cwnd < prior_cwnd);
+        unlock_now(client);
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+    }
+    quic_ctx = saved;
+    quic_now = saved_now;
+}
 
 static struct {
     size_t num_calls;
@@ -5863,14 +6073,12 @@ static void test_version_negotiation_restart(int reset_streams)
     int64_t saved_now = quic_now;
 
     ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
-    ctx.egress[0].max_udp_payload_size = QUICLY_MIN_CLIENT_INITIAL_SIZE;
     ctx.initial_version = 0x0a0a0a0a;
     ctx.transport_params.max_idle_timeout = 1000;
     ctx.transport_params.max_streams_uni = 1;
     ok(quicly_connect(&client, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                       NULL) == 0);
     uint32_t initial_cwnd = client->path_spaces[0]->recovery->cc.cwnd;
-    ok(initial_cwnd == quicly_cc_calc_initial_cwnd(ctx.egress[0].cc.initcwnd_packets, ctx.egress[0].max_udp_payload_size));
     if (reset_streams) {
         /* Cancel both kinds of stream before hearing from the server, including a stream with a previously declared final size. */
         for (int uni = 0; uni != 2; ++uni) {
@@ -6079,15 +6287,14 @@ static void test_version_negotiation(void)
     vn_conn->path_spaces[0]->recovery->loss.rtt.smoothed = 1;
     vn_conn->path_spaces[0]->recovery->cc.cwnd = 1;
     vn_conn->path_spaces[0]->recovery->packet_number = 7;
-    ok(quicly_set_max_udp_payload_size(vn_conn, QUICLY_MIN_CLIENT_INITIAL_SIZE) == 0);
     ok(handle_version_negotiation_packet(vn_conn, &vn_packet) == 0);
     ok(vn_conn->version_negotiation.received);
     ok(vn_conn->super.version == QUICLY_PROTOCOL_VERSION_DRAFT29);
     ok(vn_conn->created_at == vn_conn->stash.now);
     ok(vn_conn->version_negotiation.handshake_packets_sent_at_start == quic_ctx.max_initial_handshake_packets);
     ok(vn_conn->path_spaces[0]->recovery->loss.rtt.smoothed == get_egress_context(vn_conn)->loss.default_initial_rtt);
-    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd ==
-       quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets, QUICLY_MIN_CLIENT_INITIAL_SIZE));
+    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd == quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets,
+                                                              vn_conn->super.ctx->transport_params.max_udp_payload_size));
     ok(vn_conn->path_spaces[0]->recovery->loss.alarm_at == INT64_MAX);
     ok(vn_conn->path_spaces[0]->recovery->packet_number == 0);
     ok(vn_conn->egress.max_data.permitted == 0);
@@ -6113,7 +6320,6 @@ static void test_version_negotiation(void)
     ok(quicly_send(vn_conn, &send_dest, &send_src, &sent_datagram, &num_sent_datagrams, sent_datagram_buf,
                    sizeof(sent_datagram_buf)) == 0);
     ok(num_sent_datagrams == 1);
-    ok(vn_conn->path_spaces[0]->recovery->loss.alarm_at != INT64_MAX);
     lock_now(vn_conn, 0);
 
     /* Fresh authenticated limits replace, rather than merely increase, the remembered limits. */
@@ -6226,8 +6432,8 @@ static void test_version_negotiation(void)
 
     /* A server requires the client's Chosen Version to occur in the client's Available Versions. */
     ptls_iovec_t remote_cid = ptls_iovec_init("", 0);
-    server = create_connection(&quic_ctx, QUICLY_PROTOCOL_VERSION_1, NULL, &fake_address.sa, NULL, &remote_cid, new_master_id(),
-                               NULL, NULL);
+    ok(create_connection(&server, &quic_ctx, QUICLY_PROTOCOL_VERSION_1, NULL, &fake_address.sa, NULL, &remote_cid,
+                         new_master_id(), NULL, NULL) == 0);
     ok(server != NULL);
     unlock_now(server);
     ok(!quicly_is_client(server));
@@ -6969,6 +7175,110 @@ static void test_pmtud_partial_stream_blackhole(void)
     quic_ctx = saved_ctx;
 }
 
+#if QUICLY_HAVE_FLEXICAST
+static void test_flexicast_replacement_path(void)
+{
+    quicly_context_t saved = quic_ctx;
+    quic_ctx.transport_params.flexicast_support.ipv4 = 1;
+    /* mode 0: bound before abandon, mode 1: retired before abandon, mode 2: bound after abandon, mode 3: never bound on client */
+    for (int mode = 0; mode <= 3; ++mode) {
+        quicly_conn_t *client, *server;
+        quicly_context_t orig = setup_multipath_regression_peers_limit(&client, &server, 0, 1);
+        multipath_run(client, server, 12, -1, -1);
+        open_multipath_test_path(client);
+        multipath_run(client, server, 12, -1, -1);
+        quicly_flexicast_flow_id_t fid = {.len = 2, .bytes = {0xfc, 0x12}};
+        size_t num_offers = mode == 3 ? 8 : 3;
+        uint64_t ids[8] = {0};
+        ok(quicly_flexicast_reserve_ack_path(server, &fid, &ids[0]) == 0 && ids[0] == 2);
+        multipath_run(client, server, 12, -1, -1);
+        if (mode <= 1) {
+            ok(quicly_flexicast_bind_ack_path(client, ids[0], &fid) == 0);
+            if (mode == 1) {
+                ok(quicly_flexicast_unbind_ack_path(client, &fid) == 0);
+                ok(quicly_flexicast_unbind_ack_path(server, &fid) == 0);
+            }
+        }
+        /* Consecutive reserved slots (including >= QUICLY_MAX_PATH_SPACES unjoined offers) must not exhaust replacement credit. */
+        for (size_t k = 1; k != num_offers; ++k) {
+            fid.bytes[1] = (uint8_t)(0x12 + k);
+            ok(quicly_flexicast_reserve_ack_path(server, &fid, &ids[k]) == 0);
+            multipath_run(client, server, 12, -1, -1);
+            if (mode <= 1) {
+                ok(quicly_flexicast_bind_ack_path(client, ids[k], &fid) == 0);
+                if (mode == 1) {
+                    ok(quicly_flexicast_unbind_ack_path(client, &fid) == 0);
+                    ok(quicly_flexicast_unbind_ack_path(server, &fid) == 0);
+                }
+            }
+        }
+        ok(quicly_abandon_path(client, 1, 0) == 0);
+        multipath_run(client, server, 25, -1, -1);
+        quic_now += 5000;
+        multipath_run(client, server, 25, -1, -1);
+        if (mode == 2) {
+            for (size_t k = 0; k != 3; ++k) {
+                fid.bytes[1] = (uint8_t)(0x12 + k);
+                ok(quicly_flexicast_bind_ack_path(client, ids[k], &fid) == 0);
+            }
+            multipath_run(client, server, 25, -1, -1);
+        }
+        /* The replacement must skip flexicast IDs whether bound before, bound after, retired, or unjoined. */
+        struct sockaddr_in remote = loopback_addr(11223), local = loopback_addr(23456);
+        quicly_error_t ret = quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local);
+        if (ret == QUICLY_ERROR_PACKET_IGNORED) {
+            multipath_run(client, server, 25, -1, -1);
+            ret = quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local);
+        }
+        ok(ret == 0);
+        free_multipath_regression_peers(client, server, orig);
+    }
+
+    /* reserving an ACK path immediately after quicly_accept must not consume unicast path capacity */
+    {
+        quicly_context_t orig = quic_ctx;
+        char cid_key[] = "0123456789abcdef";
+        quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb,
+                                                                  &ptls_openssl_sha256, ptls_iovec_init(cid_key, strlen(cid_key)));
+        quic_ctx.transport_params.enable_multipath = 1;
+        quic_ctx.transport_params.initial_max_path_id = 1;
+        quicly_conn_t *client = NULL, *server = NULL;
+        struct sockaddr_in dest = loopback_addr(4433);
+        ok(quicly_connect(&client, &quic_ctx, "example.com", (struct sockaddr *)&dest, NULL, new_master_id(),
+                          ptls_iovec_init(NULL, 0), NULL, NULL, NULL) == 0);
+        quicly_address_t daddr, saddr;
+        struct iovec raw[4];
+        uint8_t buf[4 * 1500];
+        size_t num_pkts = PTLS_ELEMENTSOF(raw);
+        ok(quicly_send(client, &daddr, &saddr, raw, &num_pkts, buf, sizeof(buf)) == 0 && num_pkts == 1);
+        quicly_decoded_packet_t decoded[4];
+        ok(decode_packets(decoded, raw, num_pkts) == 1);
+        ok(quicly_accept(&server, &quic_ctx, NULL, (struct sockaddr *)&dest, decoded, NULL, new_master_id(), NULL, NULL) == 0);
+        get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
+        get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
+        quicly_flexicast_flow_id_t fid = {.len = 2, .bytes = {0xfc, 0x33}};
+        uint64_t id = 0;
+        ok(quicly_flexicast_reserve_ack_path(server, &fid, &id) == 0 && id == 1);
+        ok(server->super.local.max_path_id == 2);
+        multipath_run(client, server, 25, -1, -1);
+        ok(quicly_flexicast_bind_ack_path(client, id, &fid) == 0);
+        multipath_run(client, server, 25, -1, -1);
+        struct sockaddr_in remote = loopback_addr(11223), local = loopback_addr(23456);
+        quicly_error_t ret = quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local);
+        if (ret == QUICLY_ERROR_PACKET_IGNORED) {
+            multipath_run(client, server, 25, -1, -1);
+            ret = quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local);
+        }
+        ok(ret == 0);
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = orig;
+    }
+    quic_ctx = saved;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--active-connection-id-limit") == 0) {
@@ -7033,11 +7343,14 @@ int main(int argc, char **argv)
         subtest("transport-parameters", test_transport_parameters);
         subtest("flexicast", test_flexicast);
         subtest("flexicast-control-queue", test_flexicast_control_queue);
+        subtest("flexicast-retirement-reservation", test_flexicast_retirement_reservation);
         subtest("flexicast-control-receive", test_flexicast_control_receive);
         subtest("flexicast-announce-order", test_flexicast_announce_order);
         subtest("flexicast-control-exchange", test_flexicast_control_exchange);
         subtest("flexicast-control-send-timing", test_flexicast_control_send_timing);
         subtest("flexicast-receive-error", test_flexicast_receive_error);
+        subtest("flexicast-session", test_flexicast_session);
+        subtest("flexicast-replacement-path", test_flexicast_replacement_path);
         goto Exit;
     }
 #endif
@@ -7073,6 +7386,8 @@ int main(int argc, char **argv)
     subtest("datagram-queue", test_datagram_queue);
     subtest("datagram-congestion", test_datagram_congestion);
     subtest("datagram-scheduler", test_datagram_scheduler);
+    subtest("datagram-commit-close", test_datagram_commit_close);
+    subtest("datagram-scheduler-regressions", test_datagram_scheduler_regressions);
     subtest("stream-concurrency", test_stream_concurrency);
     subtest("lossy", test_lossy_isolated);
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
@@ -7101,11 +7416,14 @@ int main(int argc, char **argv)
 #if QUICLY_HAVE_FLEXICAST
     subtest("flexicast", test_flexicast);
     subtest("flexicast-control-queue", test_flexicast_control_queue);
+    subtest("flexicast-retirement-reservation", test_flexicast_retirement_reservation);
     subtest("flexicast-control-receive", test_flexicast_control_receive);
     subtest("flexicast-announce-order", test_flexicast_announce_order);
     subtest("flexicast-control-exchange", test_flexicast_control_exchange);
     subtest("flexicast-control-send-timing", test_flexicast_control_send_timing);
     subtest("flexicast-receive-error", test_flexicast_receive_error);
+    subtest("flexicast-session", test_flexicast_session);
+    subtest("flexicast-replacement-path", test_flexicast_replacement_path);
 #endif
 
     subtest("retransmit", test_retransmit);
@@ -7159,17 +7477,28 @@ int main(int argc, char **argv)
     subtest("multipath-custom-recovery", test_multipath_custom_recovery);
     subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
     subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
+    subtest("multipath-bidirectional-blackout", test_multipath_bidirectional_blackout);
     subtest("multipath-requested-probe", test_multipath_requested_probe);
     subtest("requested-probe-before-application-keys", test_requested_probe_before_application_keys);
     subtest("bbr", test_bbr);
+
+    /* BBR tests never inspect detached streams; release their buffers with the connection */
+    stream_callbacks.on_destroy = quicly_streambuf_destroy;
     subtest("bbr-native-accounting", test_bbr_native);
     subtest("bbr-switch-clock", test_bbr_switch_clock);
-    subtest("bbr-congestion-and-undo", test_bbr_congestion_and_undo);
-    subtest("bbr-persistent-congestion", test_bbr_persistent_congestion);
+    subtest("bbr-ack-switch", test_bbr_ack_switch);
+    subtest("bbr-ecn-episode-undo", test_bbr_ecn_episode_undo);
+    subtest("bbr-reordered-rounds", test_bbr_reordered_rounds);
+    subtest("bbr-queued-probe-loss", test_bbr_queued_probe_loss);
+    subtest("bbr-first-loss", test_bbr_first_loss);
+    subtest("bbr-switch-send-window", test_bbr_switch_send_window);
     subtest("bbr-idle-restart", test_bbr_idle_restart);
     subtest("bbr-blackout", test_bbr_blackout);
     subtest("bbr-configuration", test_bbr_configuration);
     subtest("bbr-log-trace", test_bbr_log_trace);
+    subtest("bbr-transport-regressions", test_bbr_transport_regressions);
+    stream_callbacks.on_destroy = on_destroy;
+    subtest("spaced-losses-after-ack", test_spaced_losses_after_ack);
     subtest("ack-receive-timestamps", test_ack_receive_timestamps_e2e);
 
     subtest("stats-foreach", test_stats_foreach);

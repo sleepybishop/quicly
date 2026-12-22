@@ -106,7 +106,7 @@ subtest "hello" => sub {
 
 subtest "bbr-transfer" => sub {
     my $guard = spawn_server("-C", "bbr:10:p", "-e", "$tempdir/bbr-events");
-    my $resp = `$cli -C bbr:10:p -p /12000000 127.0.0.1 $port 2> /dev/null`;
+    my $resp = `$cli -C bbr -p /12000000 127.0.0.1 $port 2> /dev/null`;
     is $?, 0, "BBR client completed";
     is length($resp), 12000000, "BBR transferred the complete response";
     is md5_hex($resp), md5_hex("hello world\n" x 1000000), "BBR response contents match";
@@ -313,7 +313,8 @@ subtest "max-data-crapped" => sub {
         my $event = from_json($line);
         if ($event->{type} =~ /^(send|receive|max_data_receive)$/) {
             $events .= "$event->{type}:";
-        } elsif ($event->{type} eq 'stream_send') {
+        } elsif ($event->{type} eq 'stream_send' && $event->{stream_id} >= 0) {
+            # CRYPTO can share the send with stream 0 and does not consume MAX_DATA credit.
             $events .= "stream_send\@$event->{stream_id}:";
         }
     }

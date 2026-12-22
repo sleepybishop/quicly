@@ -31,7 +31,6 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/maxsender.h"
 #include "quicly/sendstate.h"
-#include "quicly/cc-bbr.h"
 
 typedef struct st_quicly_sent_t quicly_sent_t;
 typedef struct st_quicly_sentmap_t quicly_sentmap_t;
@@ -61,10 +60,6 @@ typedef struct st_quicly_sent_packet_t {
      * if sent on a promoted path
      */
     uint8_t promoted_path : 1;
-    /** the preceding packet-number gap contains only expired, unacknowledged packets */
-    uint8_t expired_before : 1;
-    /** distinguishes declared loss from discarding a packet-number space */
-    uint8_t declared_lost : 1;
     /* if packet number was intentionally skipped */
     uint8_t skipped : 1;
     /**
@@ -128,8 +123,8 @@ struct st_quicly_sent_t {
     quicly_sent_acked_cb acked;
     union {
         quicly_sent_packet_t packet;
-        quicly_bbr_packet_times_t bbr_times;
-        quicly_bbr_packet_meta_t bbr_meta;
+        /* optional controller data occupies its own frame entries */
+        uint8_t cc_data[24];
         /**
          * ACK frame. Represents up to 6 ack ranges. If not full, `additional` list is terminated by .gap = 0.
          */
@@ -186,23 +181,10 @@ struct st_quicly_sent_t {
             uint64_t sequence;
         } new_connection_id;
         struct {
+            uint64_t type;
             uint32_t path_id;
-            uint64_t error_code;
-        } path_abandon;
-        struct {
-            uint32_t path_id;
-            uint64_t sequence;
-        } path_status;
-        struct {
-            uint64_t max_path_id;
-        } max_path_id;
-        struct {
-            uint64_t max_path_id;
-        } paths_blocked;
-        struct {
-            uint32_t path_id;
-            uint64_t sequence;
-        } path_cids_blocked;
+            uint64_t value;
+        } mp_control;
         struct {
             uint32_t path_id;
             uint64_t sequence;
@@ -281,10 +263,6 @@ struct st_quicly_sentmap_t {
      * is non-NULL between prepare and commit, pointing to the packet header that is being written to
      */
     quicly_sent_t *_pending_packet;
-    /** lower bound of a safe expiration gap before the first retained packet */
-    uint64_t expired_head_from;
-    /** next PN after a safe expiration gap at the tail; zero when there is no such gap */
-    uint64_t expired_tail_until;
     /** sentmap event currently being dispatched inside quicly_sentmap_update */
     quicly_sentmap_event_t current_event;
     /** optional callback notified on every sentmap event even after PTO clears frames_in_flight */
@@ -295,8 +273,6 @@ typedef struct st_quicly_sentmap_iter_t {
     quicly_sent_t *p;
     size_t count;
     struct st_quicly_sent_block_t **ref;
-    /** preceding retained packet, or UINT64_MAX at the head */
-    uint64_t previous_packet_number;
 } quicly_sentmap_iter_t;
 
 extern const quicly_sent_t quicly_sentmap__end_iter;
@@ -401,7 +377,6 @@ inline quicly_sent_t *quicly_sentmap_allocate(quicly_sentmap_t *map, quicly_sent
 inline void quicly_sentmap_init_iter(quicly_sentmap_t *map, quicly_sentmap_iter_t *iter)
 {
     /* set up the iterator */
-    iter->previous_packet_number = UINT64_MAX;
     iter->ref = &map->head;
     if (map->head != NULL) {
         assert(map->head->num_entries != 0);

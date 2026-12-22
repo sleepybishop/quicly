@@ -19,13 +19,14 @@ extern "C" {
 #define QUICLY_FLEXICAST_HARD_MAX_MEMBERS QUICLY_FLEXICAST_CC_HARD_MAX_MEMBERS
 #define QUICLY_FLEXICAST_SENT_WINDOW 2048
 #define QUICLY_FLEXICAST_REPLAY_WINDOW 64
+/* Maximum retired keys per flow; further rekeys fail with QUICLY_FLEXICAST_ERROR_STATE_EXHAUSTION. */
+#define QUICLY_FLEXICAST_MAX_RETIRED_KEYS 4096
 #define QUICLY_FLEXICAST_MAX_DATAGRAM_SIZE 65535
 #define QUICLY_FLEXICAST_DEFAULT_MAX_PACKET_SIZE 1200
 /* maximum UDP payload that fits both IPv4 and IPv6 packets */
 #define QUICLY_FLEXICAST_MAX_PACKET_SIZE 65507
 #define QUICLY_FLEXICAST_DEFAULT_ACK_FREQUENCY 8
 #define QUICLY_FLEXICAST_MAX_ACK_ENCODED_SIZE 2048
-#define QUICLY_FLEXICAST_MAX_RETIRED_KEYS 4096
 
 typedef struct st_quicly_flexicast_flow_t quicly_flexicast_flow_t;
 
@@ -66,7 +67,7 @@ typedef struct st_quicly_flexicast_member_stats_t {
     uint64_t lost_packets;
     uint64_t lost_bytes;
     uint64_t delivery_rate_bytes_per_second;
-    /* cumulative CE count for the current key epoch */
+    /* cumulative CE count across the uninterrupted membership */
     uint64_t ecn_ce_count;
     uint32_t latest_rtt_msec;
     uint32_t minimum_rtt_msec;
@@ -114,13 +115,14 @@ int quicly_flexicast_encode_datagram_packet(const quicly_flexicast_egress_t *egr
                                             uint8_t *packet, size_t packet_capacity, size_t *packet_size);
 
 int quicly_flexicast_flow_create(quicly_flexicast_flow_t **flow, const quicly_flexicast_config_t *config);
-/* rotates traffic keys; returns STATE_EXHAUSTION once QUICLY_FLEXICAST_MAX_RETIRED_KEYS distinct retired keys accumulate */
+/* rotates traffic keys and resets packet-number epoch state */
 int quicly_flexicast_flow_rekey(quicly_flexicast_flow_t *flow, ptls_iovec_t traffic_secret, uint64_t first_packet_number,
                                 int64_t now);
 void quicly_flexicast_flow_free(quicly_flexicast_flow_t *flow);
 
 const quicly_flexicast_flow_id_t *quicly_flexicast_get_flow_id(const quicly_flexicast_flow_t *flow);
 uint64_t quicly_flexicast_get_next_packet_number(const quicly_flexicast_flow_t *flow);
+uint64_t quicly_flexicast_get_total_packets_sent(const quicly_flexicast_flow_t *flow);
 int quicly_flexicast_flow_has_sender_state(const quicly_flexicast_flow_t *flow);
 
 int quicly_flexicast_get_crypto_usage(const quicly_flexicast_flow_t *flow, quicly_flexicast_crypto_usage_t *usage);
@@ -130,6 +132,12 @@ int quicly_flexicast_install_receive_floor(quicly_flexicast_flow_t *flow, uint64
 
 /* member IDs are nonzero; attach is idempotent and reactivates known members after rekey */
 int quicly_flexicast_attach(quicly_flexicast_flow_t *flow, uint64_t member_id, int64_t now);
+/* Fresh members may count ECN from FC_KEY's receive floor in the current epoch, up to the current next PN.
+ * Existing members retain their cumulative ECN baseline; delivery begins at actual attachment. */
+int quicly_flexicast_attach_at(quicly_flexicast_flow_t *flow, uint64_t member_id, uint64_t first_receive_pn, int64_t now);
+/* Attach with cumulative ECN history using a total_packets_sent snapshot from join / first key offer. */
+int quicly_flexicast_attach_with_ecn_history(quicly_flexicast_flow_t *flow, uint64_t member_id, uint64_t membership_start_sent,
+                                             int64_t now);
 int quicly_flexicast_detach(quicly_flexicast_flow_t *flow, uint64_t member_id, int64_t now);
 int quicly_flexicast_suspend(quicly_flexicast_flow_t *flow, uint64_t member_id, int64_t now);
 int quicly_flexicast_resume(quicly_flexicast_flow_t *flow, uint64_t member_id, int64_t now);
@@ -143,6 +151,8 @@ size_t quicly_flexicast_datagram_size(const quicly_flexicast_flow_t *flow, size_
 /* requires at least one active member and records ACK obligations for all active members */
 int quicly_flexicast_send_datagram(quicly_flexicast_flow_t *flow, ptls_iovec_t payload, uint8_t *packet, size_t packet_capacity,
                                    size_t *packet_size, uint64_t *packet_number, int64_t now);
+/* Member zero records the group submission. An individual member's submission takes precedence
+ * for that member, including when the group timestamp is corrected later. */
 int quicly_flexicast_mark_submitted(quicly_flexicast_flow_t *flow, uint64_t member_id, uint64_t packet_number, int64_t now,
                                     const quicly_flexicast_send_context_t *context);
 
@@ -169,7 +179,7 @@ static inline int quicly_flexicast_receive_datagram(quicly_flexicast_flow_t *flo
     return ret;
 }
 
-/* updates receiver ACK timer delay in place; zero sets immediate ACK (0 ms) and >UINT32_MAX clamps to UINT32_MAX */
+/* updates receiver ACK timer delay in place; zero sets immediate ACK (0 ms) and clamps to QUICLY_LOCAL_MAX_ACK_DELAY */
 int quicly_flexicast_set_ack_delay(quicly_flexicast_flow_t *flow, uint64_t ack_delay_msec);
 int64_t quicly_flexicast_get_ack_deadline(const quicly_flexicast_flow_t *flow);
 int quicly_flexicast_ack_is_due(const quicly_flexicast_flow_t *flow, int64_t now);
@@ -196,6 +206,56 @@ int quicly_flexicast_abandon_datagram(quicly_flexicast_flow_t *flow, uint64_t me
 
 void quicly_flexicast_cc_on_flow_timeout(quicly_flexicast_flow_t *flow, int64_t now);
 void quicly_flexicast_cc_get_flow_output(const quicly_flexicast_flow_t *flow, quicly_flexicast_cc_output_t *output);
+
+/* token-bucket pacer for flexicast flows with fractional fair-share rate support */
+typedef struct st_quicly_flexicast_pacer_t {
+    uint64_t rate_bytes_per_second;
+    /* exact rate is rate_numerator / rate_divisor bytes per second */
+    uint64_t rate_numerator;
+    uint32_t rate_divisor;
+    uint64_t tokens;
+    uint64_t burst_bytes;
+    uint64_t remainder;
+    int64_t last_refill_at;
+} quicly_flexicast_pacer_t;
+
+void quicly_flexicast_pacer_init(quicly_flexicast_pacer_t *pacer);
+uint64_t quicly_flexicast_pacer_calc_burst(uint64_t rate_bytes_per_second, uint64_t suggested_burst, size_t max_datagram_size,
+                                           size_t max_burst_bytes);
+void quicly_flexicast_pacer_update(quicly_flexicast_pacer_t *pacer, uint64_t rate_numerator, uint32_t rate_divisor,
+                                   uint64_t burst_bytes, int64_t now);
+void quicly_flexicast_pacer_consume(quicly_flexicast_pacer_t *pacer, size_t bytes);
+uint64_t quicly_flexicast_pacer_available(const quicly_flexicast_pacer_t *pacer, const quicly_flexicast_pacer_t *aggregate);
+int64_t quicly_flexicast_pacer_ready_at(const quicly_flexicast_pacer_t *pacer, const quicly_flexicast_pacer_t *aggregate,
+                                        size_t cost, int64_t now);
+
+/* address classification, announcement helpers, and ingress validation */
+typedef enum en_quicly_flexicast_announce_kind_t {
+    QUICLY_FLEXICAST_ANNOUNCE_INVALID = 0,
+    QUICLY_FLEXICAST_ANNOUNCE_WITHDRAW = 1,
+    QUICLY_FLEXICAST_ANNOUNCE_UNICAST = 2,
+    QUICLY_FLEXICAST_ANNOUNCE_SSM = 3
+} quicly_flexicast_announce_kind_t;
+
+typedef struct st_quicly_flexicast_ingress_meta_t {
+    uint8_t ip_version;
+    uint8_t source_ip[16];
+    uint8_t group_ip[16];
+    uint16_t destination_port;
+    uint32_t interface_index;
+    int truncated;
+} quicly_flexicast_ingress_meta_t;
+
+int quicly_flexicast_addr_is_multicast(uint8_t ip_version, const uint8_t *addr);
+int quicly_flexicast_addr_is_ssm(uint8_t ip_version, const uint8_t *addr);
+quicly_flexicast_announce_kind_t quicly_flexicast_classify_announce(const quicly_flexicast_announce_frame_t *frame);
+int quicly_flexicast_fill_announce_endpoints(quicly_flexicast_announce_frame_t *announce, const struct sockaddr *group_addr,
+                                             const struct sockaddr *source_addr);
+int quicly_flexicast_validate_native_ingress(const quicly_flexicast_flow_id_t *flow_id,
+                                             const quicly_flexicast_announce_frame_t *announce, uint32_t expected_interface_index,
+                                             const uint8_t *packet, size_t packet_size,
+                                             const quicly_flexicast_ingress_meta_t *ingress);
+int quicly_flexicast_is_validated_unicast_source(quicly_conn_t *conn, const struct sockaddr *peer);
 
 #ifdef __cplusplus
 }

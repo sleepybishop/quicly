@@ -241,7 +241,9 @@ static void test_packet_size_limits(void)
     for (size_t i = 0; i != PTLS_ELEMENTSOF(limits); ++i) {
         quicly_flexicast_flow_t *flow = packet_flow(0, i == 0 ? 0 : limits[i]);
         ok(quicly_flexicast_attach(flow, 1, 0) == 0);
-        size_t payload_size = limits[i] - 27 - (i == 2 ? 5 : 3), size;
+        size_t header_size = 1 + sizeof(packet_flow_bytes) + QUICLY_MAX_PN_SIZE;
+        size_t frame_header_size = 1 + quicly_encodev_capacity(limits[i]);
+        size_t payload_size = limits[i] - header_size - QUICLY_AEAD_TAG_SIZE - frame_header_size, size;
         uint64_t pn;
         ok(quicly_flexicast_datagram_size(flow, payload_size) == limits[i]);
         ok(quicly_flexicast_datagram_size(flow, payload_size + 1) == 0);
@@ -323,7 +325,7 @@ static void test_datagram_packet_encoder(void)
     rx = packet_flow(0, 0);
     ok(quicly_flexicast_encode_datagram_packet(&egress, &flow_id, 0, QUICLY_SEND_PN_SIZE, ptls_iovec_init(NULL, 0), packet,
                                                sizeof(packet), &size) == 0);
-    ok(size == quicly_flexicast_datagram_size(rx, 0));
+    ok(size == quicly_flexicast_datagram_packet_size(&egress, &flow_id, QUICLY_SEND_PN_SIZE, 0));
     ok(quicly_flexicast_receive_datagram(rx, packet, size, &received, &pn, 0, 1) == 0 && pn == 0 && received.len == 0);
     ok((packet[0] & 0x3) + 1 == QUICLY_SEND_PN_SIZE);
     quicly_flexicast_flow_free(rx);

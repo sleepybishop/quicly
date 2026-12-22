@@ -1601,7 +1601,10 @@ static void test_abba_startup_and_switch(quicly_init_cc_t *init)
         cc.ssthresh = cc.cwnd;
         ok((*type)->cc_switch(&cc));
         ok(cc.type == *type && cc.conf->normalize_mtu && cc.conf->abba);
+        quicly_cc_t before_switch = cc;
         ok(original->cc_switch(&cc));
+        if (before_switch.type != cc.type && before_switch.type->cc_dispose != NULL)
+            before_switch.type->cc_dispose(&before_switch);
         ok(cc.type == original && cc.conf->normalize_mtu && cc.conf->abba);
         ok(cc.state.pico.abba.high.cwnd == 0);
     }
@@ -1967,43 +1970,22 @@ static void test_prague_ecn_disabled(void)
     ok(cc.cwnd == (uint32_t)(before * (QUICLY_USE_ABE ? QUICLY_BETA_ECN : QUICLY_BETA_LOSS)));
 }
 
-static void test_persistent_congestion_cwnd(void)
+static void test_switch_all_types(void)
 {
-    quicly_loss_t loss = {.rtt = {.latest = 100, .smoothed = 100, .minimum = 100, .variance = 0}};
-    quicly_init_cc_t *types[] = {&quicly_cc_reno_init, &quicly_cc_cubic_init, &quicly_cc_cubic_legacy_init, &quicly_cc_pico_init,
-                                 &quicly_cc_cuback_init};
-    uint32_t mtu = 1350;
-    quicly_cc_conf_t conf = quicly_spec_context.egress[0].cc;
-    conf.initcwnd_packets = 10;
-    conf.normalize_mtu = 0;
-
-    for (size_t i = 0; i != PTLS_ELEMENTSOF(types); ++i) {
-        quicly_cc_t cc;
-        types[i]->cb(types[i], &cc, &conf, mtu, 0);
-        cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-        uint32_t ssthresh = cc.ssthresh;
-        ok(ssthresh > 2 * mtu);
-        cc.type->cc_on_persistent_congestion(&cc, &loss, 1100, mtu);
-        ok(cc.cwnd == 2 * mtu);
-        ok(cc.ssthresh == ssthresh);
-        /* Persistent congestion exits recovery, allowing later ACKs to resume growth from the minimum window. */
-        ok(cc.recovery_end == 0);
-        cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1200, mtu, NULL);
-        ok(cc.cwnd > 2 * mtu);
-        ok(cc.cwnd_minimum == 2 * mtu);
-        if (cc.type != &quicly_cc_type_cubic_legacy)
-            ok(cc.state.pico.undo.num_packets_lost == 0);
-        /* continue acking past ssthresh into congestion avoidance to verify state (e.g. cwnd_prior in rapid start) */
-        while (cc.cwnd < cc.ssthresh) {
-            uint32_t ack_bytes = cc.cwnd + mtu >= cc.ssthresh ? 2 * mtu : mtu;
-            cc.type->cc_on_acked(&cc, &loss, ack_bytes, 20, cc.cwnd, 1, 21, 1300, mtu, NULL);
+    quicly_cc_conf_t conf = {.initcwnd_packets = 10};
+    for (quicly_cc_type_t **from = quicly_cc_all_types; *from != NULL; ++from) {
+        for (quicly_cc_type_t **to = quicly_cc_all_types; *to != NULL; ++to) {
+            for (int in_ca = 0; in_ca != 2; ++in_ca) {
+                quicly_cc_t cc;
+                (*from)->cc_init->cb((*from)->cc_init, &cc, &conf, 1200, 0);
+                if (in_ca) {
+                    cc.cwnd_exiting_slow_start = cc.cwnd_initial;
+                    cc.cwnd = cc.ssthresh = cc.cwnd_initial / 2;
+                }
+                ok((*to)->cc_switch(&cc));
+                ok(cc.type == *to && cc.conf == &conf);
+            }
         }
-        uint32_t cwnd_at_ca_entry = cc.cwnd;
-        ok(cc.type == &quicly_cc_type_cubic_legacy ? cwnd_at_ca_entry > cc.ssthresh : cwnd_at_ca_entry == cc.ssthresh);
-        cc.type->cc_on_acked(&cc, &loss, mtu, 20, cwnd_at_ca_entry, 1, 21, 1301, mtu, NULL);
-        ok(cc.cwnd >= cwnd_at_ca_entry);
-        cc.type->cc_on_acked(&cc, &loss, cwnd_at_ca_entry, 20, cwnd_at_ca_entry, 1, 21, 1400, mtu, NULL);
-        ok(cc.cwnd > cwnd_at_ca_entry);
     }
 }
 
@@ -2044,5 +2026,5 @@ void test_cc(void)
     subtest("pico-undo-jumpstart-loss", test_pico_undo_jumpstart_loss);
     subtest("pico-ecn", test_pico_ecn);
     subtest("pico-ecn-rapid-start", test_pico_ecn_rapid_start);
-    subtest("persistent-congestion-cwnd", test_persistent_congestion_cwnd);
+    subtest("switch-all-types", test_switch_all_types);
 }

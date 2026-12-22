@@ -36,10 +36,8 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/pacer.h"
 #include "quicly/loss.h"
-#include "quicly/cc-bbr.h"
 
 #define QUICLY_MIN_CWND 2
-#define QUICLY_BBR_DEFAULT_PROBE_RTT_INTERVAL_MS 5000
 /**
  * Reference maximum UDP payload size used for packet-size-neutral congestion control. This is the midpoint of the maximum UDP
  * payload sizes of IPv4 and IPv6 packets carried at an IP MTU of 1500 bytes.
@@ -97,9 +95,6 @@ typedef struct st_quicly_cc_conf_t {
      * if CC growth should be normalized to the reference packet size rather than the path's maximum UDP payload size
      */
     uint8_t normalize_mtu : 1;
-    /* BBR probe_rtt interval in ms (0 = disable periodic probe_rtt);
-     * above 5000 ms, BBR scales min_rtt's filter window to 2x this interval */
-    uint32_t bbr_probe_rtt_interval_ms;
 } quicly_cc_conf_t;
 
 enum en_quicly_cc_rapid_start_state_t {
@@ -303,7 +298,7 @@ typedef struct st_quicly_cc_t {
      * State information specific to the congestion controller implementation.
      */
     union {
-        quicly_cc_bbr_t bbr;
+        struct st_quicly_cc_bbr_t *bbr;
         /**
          * State information shared by Reno, Pico, Cubic, and Cuback.
          */
@@ -461,6 +456,12 @@ typedef struct st_quicly_cc_t {
     uint64_t num_prague_reductions;
 } quicly_cc_t;
 
+typedef struct st_quicly_cc_pacing_t {
+    uint32_t bytes_per_msec;
+    int limit_burst;
+    int64_t next_change_at; /* absolute milliseconds, or INT64_MAX */
+} quicly_cc_pacing_t;
+
 struct st_quicly_cc_type_t {
     /**
      * name (e.g., "reno")
@@ -506,10 +507,10 @@ struct st_quicly_cc_type_t {
      * [optional] updates whether the sender is CC-limited
      */
     void (*cc_update_cc_limited)(quicly_cc_t *cc, int cc_limited, int64_t now);
-    /**
-     * [optional] Called when persistent congestion is observed.
-     */
-    void (*cc_on_persistent_congestion)(quicly_cc_t *cc, const quicly_loss_t *loss, int64_t now, uint32_t max_udp_payload_size);
+    /* [optional] releases controller-owned state; cc_switch does not call this on the replaced state */
+    void (*cc_dispose)(quicly_cc_t *cc);
+    /* [optional] rate and burst policy; controllers supplying this require a pacer and must not mutate state */
+    quicly_cc_pacing_t (*cc_get_pacing)(const quicly_cc_t *cc, uint64_t inflight, double now);
 };
 
 /**

@@ -38,9 +38,13 @@ typedef struct st_quicly_flexicast_cc_config_t {
 #define QUICLY_FLEXICAST_SAMPLE_HOST_LIMITED 0x04U
 #define QUICLY_FLEXICAST_SAMPLE_MIXED 0x08U
 
-#define QUICLY_FLEXICAST_RTT_VALID 0x01U
-#define QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT 0x02U
+#define QUICLY_FLEXICAST_RTT_UNSPECIFIED 0U
+#define QUICLY_FLEXICAST_RTT_FRESH 1U
+#define QUICLY_FLEXICAST_RTT_STALE 2U
 
+/* ABI change: detailed delivery-sample timestamps, bytes, fanout, pacing rate and RTT sample provenance are no longer supplied.
+ * Rebuild external controllers against this header. Migrate their readers to delivery_rate_bytes_per_second,
+ * delivery_rate_sample_epoch, delivery_sample_flags and the aggregate RTT fields below where applicable. */
 typedef struct st_quicly_flexicast_feedback_t {
     uint64_t member_id;
     uint64_t epoch;
@@ -54,31 +58,21 @@ typedef struct st_quicly_flexicast_feedback_t {
     /* identifies completed delivery-rate sample; zero when unavailable */
     uint64_t delivery_rate_sample_epoch;
     uint32_t delivery_sample_flags;
-    uint32_t delivery_sample_fanout;
-    uint64_t delivery_sample_bytes;
-    uint64_t delivery_sample_pacing_rate_bytes_per_second;
-    int64_t delivery_sample_sent_at_start;
-    int64_t delivery_sample_sent_at_end;
-    int64_t delivery_sample_acked_at_start;
-    int64_t delivery_sample_acked_at_end;
     uint64_t ecn_ce_count;
     uint32_t latest_rtt_msec;
     uint32_t minimum_rtt_msec;
     uint32_t smoothed_rtt_msec;
     uint32_t ack_delay_msec;
-    /* independent RTT sample provenance, updated when largest_acknowledged is newly ACKed */
-    uint64_t rtt_sample_epoch;
-    int64_t rtt_sample_at;
-    uint32_t raw_rtt_msec;
-    uint32_t rtt_ack_delay_msec;
-    uint32_t applied_ack_delay_msec;
-    uint32_t rtt_sample_flags;
     int64_t now;
     /* post-retirement pending packet state for this member when pending_valid is non-zero */
     uint64_t oldest_pending_pn;
+    /* A positive value overrides the group timestamp for this member. Zero leaves the group clock in effect. */
     int64_t oldest_pending_sent_at;
     uint8_t pending_valid;
     uint8_t has_pending;
+    /* FRESH includes zero-millisecond observations; STALE means no new observation in this callback.
+     * UNSPECIFIED preserves direct producers: supplied RTT fields are treated as current. */
+    uint8_t rtt_sample_status;
 } quicly_flexicast_feedback_t;
 
 #define QUICLY_FLEXICAST_CC_REASON_NONE 0U
@@ -106,6 +100,8 @@ struct st_quicly_flexicast_cc_type_t {
     void (*on_packet_sent)(quicly_flexicast_cc_t *cc, uint64_t packet_number, size_t packet_size, int64_t now);
     void (*on_feedback)(quicly_flexicast_cc_t *cc, const quicly_flexicast_feedback_t *feedback);
     void (*on_timeout)(quicly_flexicast_cc_t *cc, int64_t now);
+    /* Member zero updates the group timestamp for the given packet. For an individual member,
+     * oldest_sent_at follows the same convention as oldest_pending_sent_at in feedback. */
     void (*on_member_pending_updated)(quicly_flexicast_cc_t *cc, uint64_t member_id, int has_pending, uint64_t oldest_pending_pn,
                                       int64_t oldest_sent_at, int64_t now);
 };
@@ -185,13 +181,12 @@ static inline int quicly_flexicast_cc_on_member_added(quicly_flexicast_cc_t *cc,
         return 0;
     if (member_id == 0)
         return -1;
-    if (cc->type->on_member_added != NULL) {
-        int ret = cc->type->on_member_added(cc, member_id, now);
+    int ret = cc->type->on_member_added != NULL ? cc->type->on_member_added(cc, member_id, now) : 0;
+    if (cc->type->on_member_added != NULL)
         quicly_flexicast_cc_normalize_output(cc);
-        return ret;
-    }
-    cc->output.reason = QUICLY_FLEXICAST_CC_REASON_NONE;
-    return 0;
+    else
+        cc->output.reason = QUICLY_FLEXICAST_CC_REASON_NONE;
+    return ret;
 }
 
 static inline void quicly_flexicast_cc_on_member_removed(quicly_flexicast_cc_t *cc, uint64_t member_id, int64_t now)
@@ -210,11 +205,10 @@ static inline void quicly_flexicast_cc_on_member_suspended(quicly_flexicast_cc_t
 {
     if (cc == NULL || member_id == 0)
         return;
-    if (cc->type->on_member_suspended != NULL) {
-        cc->type->on_member_suspended(cc, member_id, now);
-        quicly_flexicast_cc_normalize_output(cc);
-    } else if (cc->type->on_member_removed != NULL) {
-        cc->type->on_member_removed(cc, member_id, now);
+    void (*cb)(quicly_flexicast_cc_t *, uint64_t, int64_t) =
+        cc->type->on_member_suspended != NULL ? cc->type->on_member_suspended : cc->type->on_member_removed;
+    if (cb != NULL) {
+        cb(cc, member_id, now);
         quicly_flexicast_cc_normalize_output(cc);
     } else {
         cc->output.reason = QUICLY_FLEXICAST_CC_REASON_NONE;
@@ -223,12 +217,10 @@ static inline void quicly_flexicast_cc_on_member_suspended(quicly_flexicast_cc_t
 
 static inline void quicly_flexicast_cc_on_epoch_reset(quicly_flexicast_cc_t *cc, int64_t now)
 {
-    if (cc == NULL)
-        return;
-    if (cc->type->on_epoch_reset != NULL) {
+    if (cc != NULL && cc->type->on_epoch_reset != NULL) {
         cc->type->on_epoch_reset(cc, now);
         quicly_flexicast_cc_normalize_output(cc);
-    } else {
+    } else if (cc != NULL) {
         cc->output.reason = QUICLY_FLEXICAST_CC_REASON_NONE;
     }
 }
@@ -236,9 +228,7 @@ static inline void quicly_flexicast_cc_on_epoch_reset(quicly_flexicast_cc_t *cc,
 static inline void quicly_flexicast_cc_on_packet_sent(quicly_flexicast_cc_t *cc, uint64_t packet_number, size_t packet_size,
                                                       int64_t now)
 {
-    if (cc == NULL)
-        return;
-    if (cc->type->on_packet_sent != NULL) {
+    if (cc != NULL && cc->type->on_packet_sent != NULL) {
         cc->type->on_packet_sent(cc, packet_number, packet_size, now);
         quicly_flexicast_cc_normalize_output(cc);
     }
@@ -247,9 +237,7 @@ static inline void quicly_flexicast_cc_on_packet_sent(quicly_flexicast_cc_t *cc,
 static inline void quicly_flexicast_cc_on_member_pending_updated(quicly_flexicast_cc_t *cc, uint64_t member_id, int has_pending,
                                                                  uint64_t oldest_pending_pn, int64_t oldest_sent_at, int64_t now)
 {
-    if (cc == NULL)
-        return;
-    if (cc->type->on_member_pending_updated != NULL) {
+    if (cc != NULL && cc->type->on_member_pending_updated != NULL) {
         cc->type->on_member_pending_updated(cc, member_id, has_pending, oldest_pending_pn, oldest_sent_at, now);
         quicly_flexicast_cc_normalize_output(cc);
     }
@@ -269,12 +257,10 @@ static inline void quicly_flexicast_cc_on_feedback(quicly_flexicast_cc_t *cc, co
 
 static inline void quicly_flexicast_cc_on_timeout(quicly_flexicast_cc_t *cc, int64_t now)
 {
-    if (cc == NULL)
-        return;
-    if (cc->type->on_timeout != NULL) {
+    if (cc != NULL && cc->type->on_timeout != NULL) {
         cc->type->on_timeout(cc, now);
         quicly_flexicast_cc_normalize_output(cc);
-    } else {
+    } else if (cc != NULL) {
         cc->output.reason = QUICLY_FLEXICAST_CC_REASON_NONE;
     }
 }
@@ -283,12 +269,12 @@ static inline void quicly_flexicast_cc_get_output(const quicly_flexicast_cc_t *c
 {
     if (output == NULL)
         return;
-    if (cc == NULL) {
+    if (cc != NULL) {
+        *output = cc->output;
+    } else {
         memset(output, 0, sizeof(*output));
         output->next_timeout = INT64_MAX;
-        return;
     }
-    *output = cc->output;
 }
 
 #ifdef __cplusplus

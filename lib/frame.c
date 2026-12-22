@@ -48,7 +48,7 @@ static uint8_t *encode_ack_frame_core(uint8_t *dst, uint8_t *dst_end, quicly_ran
     do {                                                                                                                           \
         uint64_t _start = (start), _end = (end);                                                                                   \
         assert(_start < _end);                                                                                                     \
-        if ((size_t)(dst_end - dst) < quicly_encodev_capacity(_end - _start - 1) + reserve_tail)                                   \
+        if ((size_t)(dst_end - dst) < quicly_encodev_capacity(_end - _start - 1) + reserve_tail)                                                  \
             return NULL;                                                                                                           \
         dst = quicly_encodev(dst, _end - _start - 1);                                                                              \
     } while (0)
@@ -121,20 +121,21 @@ static uint8_t *encode_ack_receive_timestamps_core(uint8_t *dst, uint8_t *dst_en
     if ((dst = encode_ack_frame_core(dst, dst_end, ranges, ecn_counts, ack_delay, has_ecn, 1)) == NULL)
         return NULL;
 
-    /* size timestamp ranges from newest to oldest, omitting older ones if buffer space is exhausted */
+    /* filter and size timestamp ranges from newest to oldest, omitting older ones if buffer space is exhausted */
     size_t avail = (size_t)(dst_end - dst), payload_bytes = 0, accepted = 0;
     uint64_t range_count = 0, cur_add_count = 0, prev_pn = 0, prev_q = 0;
+    const quicly_receive_timestamp_t *picked[QUICLY_MAX_RECEIVE_TIMESTAMPS];
+    size_t limit = max_timestamps < PTLS_ELEMENTSOF(picked) ? (size_t)max_timestamps : PTLS_ELEMENTSOF(picked);
 
-    if (timestamps != NULL && max_timestamps != 0) {
-        for (size_t i = num_timestamps; i > 0 && accepted < max_timestamps; --i) {
+    if (timestamps != NULL && limit != 0) {
+        for (size_t i = num_timestamps; i > 0 && accepted < limit; --i) {
             uint64_t pn = timestamps[i - 1].packet_number;
             if (!ranges_contains_pn(ranges, pn))
                 continue;
             uint64_t q = timestamps[i - 1].timestamp >> timestamps_exponent;
             assert(q <= (UINT64_C(0x3fffffffffffffff) >> timestamps_exponent));
             assert(accepted == 0 || q <= prev_q);
-            uint64_t delta = accepted == 0 ? q : prev_q - q;
-            size_t delta_cap = quicly_encodev_capacity(delta);
+            size_t delta_cap = quicly_encodev_capacity(accepted == 0 ? q : prev_q - q);
 
             if (accepted > 0 && prev_pn > 0 && pn == prev_pn - 1) {
                 uint64_t new_add = cur_add_count + 1;
@@ -144,9 +145,8 @@ static uint8_t *encode_ack_receive_timestamps_core(uint8_t *dst, uint8_t *dst_en
                 payload_bytes += extra;
                 cur_add_count = new_add;
             } else {
-                uint64_t delta_la = largest_acked - pn;
                 uint64_t new_rc = range_count + 1;
-                size_t extra = quicly_encodev_capacity(delta_la) + 1 + delta_cap;
+                size_t extra = quicly_encodev_capacity(largest_acked - pn) + 1 + delta_cap;
                 if (quicly_encodev_capacity(new_rc) + payload_bytes + extra > avail)
                     break;
                 payload_bytes += extra;
@@ -155,7 +155,7 @@ static uint8_t *encode_ack_receive_timestamps_core(uint8_t *dst, uint8_t *dst_en
             }
             prev_pn = pn;
             prev_q = q;
-            ++accepted;
+            picked[accepted++] = timestamps + (i - 1);
         }
     }
 
@@ -165,32 +165,16 @@ static uint8_t *encode_ack_receive_timestamps_core(uint8_t *dst, uint8_t *dst_en
     }
 
     dst = quicly_encodev(dst, range_count);
-    int is_first = 1;
-    size_t i = num_timestamps;
-    while (accepted > 0) {
-        while (!ranges_contains_pn(ranges, timestamps[i - 1].packet_number))
-            --i;
-        uint64_t range_largest_pn = timestamps[i - 1].packet_number;
-        cur_add_count = 0;
-        for (size_t j = i - 1; j > 0 && cur_add_count + 1 < accepted; --j) {
-            if (!ranges_contains_pn(ranges, timestamps[j - 1].packet_number))
-                continue;
-            if (timestamps[j - 1].packet_number + 1 != range_largest_pn - cur_add_count)
-                break;
-            ++cur_add_count;
-        }
-        dst = quicly_encodev(dst, largest_acked - range_largest_pn);
-        dst = quicly_encodev(dst, cur_add_count);
-        for (uint64_t k = 0; k <= cur_add_count; ++k) {
-            while (!ranges_contains_pn(ranges, timestamps[i - 1].packet_number))
-                --i;
-            uint64_t q = timestamps[i - 1].timestamp >> timestamps_exponent;
-            uint64_t delta = is_first ? q : prev_q - q;
-            dst = quicly_encodev(dst, delta);
+    for (size_t i = 0; i < accepted;) {
+        uint64_t range_largest = picked[i]->packet_number, add = 0;
+        while (i + add + 1 < accepted && picked[i + add + 1]->packet_number + 1 == range_largest - add)
+            ++add;
+        dst = quicly_encodev(dst, largest_acked - range_largest);
+        dst = quicly_encodev(dst, add);
+        for (uint64_t k = 0; k <= add; ++k, ++i) {
+            uint64_t q = picked[i]->timestamp >> timestamps_exponent;
+            dst = quicly_encodev(dst, i == 0 ? q : prev_q - q);
             prev_q = q;
-            is_first = 0;
-            --i;
-            --accepted;
         }
     }
     assert(dst <= dst_end);
@@ -530,12 +514,27 @@ quicly_error_t quicly_decode_fc_state_frame(const uint8_t **src, const uint8_t *
     return 0;
 }
 
+static size_t fc_key_hash_length(uint64_t algorithm)
+{
+    /* RFC 9001 section 5.3 permitted TLS 1.3 cipher suites (zero-extended 16-bit IDs) */
+    switch (algorithm) {
+    case 0x1301: /* TLS_AES_128_GCM_SHA256 */
+    case 0x1303: /* TLS_CHACHA20_POLY1305_SHA256 */
+    case 0x1304: /* TLS_AES_128_CCM_SHA256 */
+        return 32;
+    case 0x1302: /* TLS_AES_256_GCM_SHA384 */
+        return 48;
+    default:
+        return 0;
+    }
+}
+
 size_t quicly_fc_key_frame_capacity(const quicly_flexicast_key_frame_t *frame)
 {
-    size_t prefix, pn_capacity, key_len_capacity;
+    size_t prefix, pn_capacity, key_len_capacity, hash_len;
 
-    if (frame == NULL || frame->first_packet_number > PTLS_QUICINT_MAX || frame->key.len > PTLS_QUICINT_MAX ||
-        (frame->key.len != 0 && frame->key.base == NULL) ||
+    if (frame == NULL || frame->first_packet_number > PTLS_QUICINT_MAX || (hash_len = fc_key_hash_length(frame->algorithm)) == 0 ||
+        frame->key.len != hash_len || frame->key.base == NULL ||
         (prefix = fc_frame_prefix_capacity(QUICLY_FRAME_TYPE_FC_KEY, &frame->flow_id, frame->sequence)) == 0)
         return 0;
     pn_capacity = quicly_encodev_capacity(frame->first_packet_number);
@@ -561,18 +560,22 @@ uint8_t *quicly_encode_fc_key_frame(uint8_t *dst, const quicly_flexicast_key_fra
 quicly_error_t quicly_decode_fc_key_frame(const uint8_t **src, const uint8_t *end, quicly_flexicast_key_frame_t *frame)
 {
     uint64_t key_len;
+    size_t hash_len;
     quicly_error_t ret;
 
     memset(frame, 0, sizeof(*frame));
     if ((ret = decode_fc_frame_prefix(src, end, &frame->flow_id, &frame->sequence)) != 0)
         return ret;
     if ((frame->first_packet_number = quicly_decodev(src, end)) == UINT64_MAX ||
-        (key_len = quicly_decodev(src, end)) == UINT64_MAX || (size_t)(end - *src) < 8 ||
-        key_len > (uint64_t)((end - *src) - 8))
+        (key_len = quicly_decodev(src, end)) == UINT64_MAX || (size_t)(end - *src) < 8 || key_len > (uint64_t)((end - *src) - 8))
         return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
     frame->key = ptls_iovec_init(*src, (size_t)key_len);
     *src += key_len;
     frame->algorithm = quicly_decode64(src);
+    if ((hash_len = fc_key_hash_length(frame->algorithm)) == 0)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if (frame->key.len != hash_len)
+        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
     return 0;
 }
 #endif

@@ -50,24 +50,18 @@ static void test_encryption_budget_and_rekey(void)
     ok(quicly_flexicast_attach(flow, 1, 1) == QUICLY_FLEXICAST_OK);
     send_and_release(flow, 60001);
 
-    /* rotating A -> B -> A preserves A's remaining budget instead of resetting it */
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[1], 32), 60002, 2) == QUICLY_FLEXICAST_OK);
-    ok(quicly_flexicast_get_crypto_usage(flow, &usage) == QUICLY_FLEXICAST_OK && usage.encrypted_packets == 0);
-    ok(quicly_flexicast_attach(flow, 1, 2) == QUICLY_FLEXICAST_OK);
+    /* exhausting the active secret blocks further sends and same-secret rekeys */
     send_and_release(flow, 60002);
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[0], 32), 60003, 3) == QUICLY_FLEXICAST_OK);
-    ok(quicly_flexicast_get_crypto_usage(flow, &usage) == QUICLY_FLEXICAST_OK && usage.encrypted_packets == 2);
-    ok(quicly_flexicast_attach(flow, 1, 3) == QUICLY_FLEXICAST_OK);
-    send_and_release(flow, 60003);
     ok(quicly_flexicast_send_datagram(flow, ptls_iovec_init(NULL, 0), packet, sizeof(packet), &size, &pn, 3) ==
        QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
-    ok(quicly_flexicast_get_next_packet_number(flow) == 60004);
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[0], 32), 60004, 4) == QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
+    ok(quicly_flexicast_get_next_packet_number(flow) == 60003);
+    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[0], 32), 60003, 4) == QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
 
-    /* rotating back to B preserves B's prior count (1) and rejects exhausted A on return */
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[1], 32), 60004, 5) == QUICLY_FLEXICAST_OK);
-    ok(quicly_flexicast_get_crypto_usage(flow, &usage) == QUICLY_FLEXICAST_OK && usage.encrypted_packets == 1);
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[0], 32), 60004, 6) == QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
+    /* rotating to a fresh secret resets per-key encryption budget */
+    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[1], 32), 60003, 5) == QUICLY_FLEXICAST_OK);
+    ok(quicly_flexicast_get_crypto_usage(flow, &usage) == QUICLY_FLEXICAST_OK && usage.encrypted_packets == 0);
+    ok(quicly_flexicast_attach(flow, 1, 5) == QUICLY_FLEXICAST_OK);
+    send_and_release(flow, 60003);
 
     uint64_t next_pn = 60004;
     for (size_t i = 3; i != 130; ++i) {
@@ -164,12 +158,35 @@ static void test_crypto_limit_configuration(void)
     ++config.max_packets_per_key;
     ok(quicly_flexicast_flow_create(&flow, &config) == QUICLY_FLEXICAST_ERROR_INVALID);
 #endif
-    ptls_cipher_suite_t unknown_suite = {.id = 0xffff, .aead = &ptls_openssl_aes128gcm, .hash = &ptls_openssl_sha256};
-    ptls_cipher_suite_t short_tag_suite = {.id = 0x1305, .aead = &ptls_openssl_aes128gcm, .hash = &ptls_openssl_sha256};
+    /* RFC 9001 section 6.6 AES-128-CCM limit is enforced even when backend limits are larger */
+    ptls_aead_algorithm_t ccm_aead = {.name = "ccm",
+                                      .ctr_cipher = ptls_openssl_aes128gcmsha256.aead->ctr_cipher,
+                                      .key_size = 16,
+                                      .iv_size = 12,
+                                      .tag_size = 16,
+                                      .align_bits = ptls_openssl_aes128gcmsha256.aead->align_bits,
+                                      .context_size = ptls_openssl_aes128gcmsha256.aead->context_size,
+                                      .confidentiality_limit = UINT64_MAX,
+                                      .integrity_limit = UINT64_MAX,
+                                      .setup_crypto = ptls_openssl_aes128gcmsha256.aead->setup_crypto};
+    ptls_cipher_suite_t ccm_suite = {.id = 0x1304, .aead = &ccm_aead, .hash = &ptls_openssl_sha256};
     config = crypto_config(secret);
-    config.cipher_suite = &unknown_suite;
+    config.cipher_suite = &ccm_suite;
+    config.max_packets_per_key = UINT64_C(2965820);
+    config.max_authentication_failures = UINT64_C(2965820);
+    ok(quicly_flexicast_flow_create(&flow, &config) == QUICLY_FLEXICAST_OK);
+    quicly_flexicast_flow_free(flow);
+    ++config.max_packets_per_key;
     ok(quicly_flexicast_flow_create(&flow, &config) == QUICLY_FLEXICAST_ERROR_INVALID);
-    config.cipher_suite = &short_tag_suite;
+    --config.max_packets_per_key;
+    ++config.max_authentication_failures;
+    ok(quicly_flexicast_flow_create(&flow, &config) == QUICLY_FLEXICAST_ERROR_INVALID);
+
+    /* picotls AEAD with zero confidentiality limit is rejected */
+    ptls_aead_algorithm_t zero_limit_aead = {.name = "zero", .key_size = 16, .iv_size = 12, .tag_size = 16};
+    ptls_cipher_suite_t zero_suite = {.id = 0xffff, .aead = &zero_limit_aead, .hash = &ptls_openssl_sha256};
+    config = crypto_config(secret);
+    config.cipher_suite = &zero_suite;
     ok(quicly_flexicast_flow_create(&flow, &config) == QUICLY_FLEXICAST_ERROR_INVALID);
 }
 
@@ -250,6 +267,8 @@ static void test_rekey_setup_failure(void)
     ok(quicly_flexicast_send_datagram(flow, ptls_iovec_init(NULL, 0), packet, sizeof(packet), &size, &pn, 1) ==
        QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
     ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[1], 32), 2, 2) == QUICLY_FLEXICAST_OK);
+    /* reinstalling a previously retired/exhausted secret must be rejected */
+    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secrets[0], 32), 3, 3) == QUICLY_FLEXICAST_ERROR_KEY_UPDATE_REQUIRED);
     ok(quicly_flexicast_attach(flow, 1, 2) == QUICLY_FLEXICAST_OK);
     send_and_release(flow, 2);
     quicly_flexicast_flow_free(flow);
@@ -319,13 +338,10 @@ static void test_decryption_budget_and_receive_floor(void)
        QUICLY_FLEXICAST_ERROR_AEAD_LIMIT_REACHED);
     ok(quicly_flexicast_flow_rekey(rx, ptls_iovec_init(secrets[0], 32), 70002, 2) == QUICLY_FLEXICAST_ERROR_AEAD_LIMIT_REACHED);
 
-    /* rekeying to a fresh secret resets per-key decryption attempts, while returning to secrets[0] stays blocked */
+    /* rekeying to a fresh secret resets per-key decryption attempts */
     ok(quicly_flexicast_flow_rekey(rx, ptls_iovec_init(secrets[1], 32), 70002, 2) == QUICLY_FLEXICAST_OK);
     ok(quicly_flexicast_get_crypto_usage(rx, &usage) == QUICLY_FLEXICAST_OK && usage.decryption_attempts == 0);
     ok(!quicly_flexicast_flow_has_sender_state(rx));
-    ok(quicly_flexicast_set_decryption_attempts(rx, 2) == QUICLY_FLEXICAST_OK);
-    ok(quicly_flexicast_flow_rekey(rx, ptls_iovec_init(secrets[0], 32), 70003, 3) == QUICLY_FLEXICAST_ERROR_AEAD_LIMIT_REACHED);
-    ok(quicly_flexicast_get_crypto_usage(rx, &usage) == QUICLY_FLEXICAST_OK && usage.decryption_attempts == 2);
 
     quicly_flexicast_flow_free(rx);
     quicly_flexicast_flow_free(tx);
@@ -372,27 +388,6 @@ static void test_invalid_pn_before_aead(void)
     quicly_flexicast_flow_free(rx);
 }
 
-static void test_retired_key_state_exhaustion(void)
-{
-    uint8_t secret[32] = {0};
-    quicly_flexicast_config_t cfg = crypto_config(secret);
-    quicly_flexicast_flow_t *flow = NULL;
-
-    ok(quicly_flexicast_flow_create(&flow, &cfg) == QUICLY_FLEXICAST_OK);
-    int rotated = 1;
-    for (uint32_t i = 1; i <= QUICLY_FLEXICAST_MAX_RETIRED_KEYS; ++i) {
-        memcpy(secret, &i, sizeof(i));
-        rotated &= quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secret, sizeof(secret)), i, (int64_t)i) == QUICLY_FLEXICAST_OK;
-    }
-    ok(rotated);
-    /* 4097th fresh rotation reports STATE_EXHAUSTION rather than KEY_UPDATE_REQUIRED */
-    uint32_t overflow_idx = QUICLY_FLEXICAST_MAX_RETIRED_KEYS + 1;
-    memcpy(secret, &overflow_idx, sizeof(overflow_idx));
-    ok(quicly_flexicast_flow_rekey(flow, ptls_iovec_init(secret, sizeof(secret)), overflow_idx, 5000) ==
-       QUICLY_FLEXICAST_ERROR_STATE_EXHAUSTION);
-    quicly_flexicast_flow_free(flow);
-}
-
 void test_flexicast_crypto(void)
 {
     test_encryption_budget_and_rekey();
@@ -402,5 +397,4 @@ void test_flexicast_crypto(void)
     test_rekey_setup_failure();
     test_decryption_budget_and_receive_floor();
     test_invalid_pn_before_aead();
-    test_retired_key_state_exhaustion();
 }

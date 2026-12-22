@@ -25,22 +25,15 @@
 quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap_iter_t *iter, int64_t now, uint32_t max_ack_delay,
                                              int is_closing)
 {
-    if (loss->before_expire != NULL)
-        loss->before_expire(loss);
     quicly_sentmap_init_iter(&loss->sentmap, iter);
-
     double retire_before = now - quicly_loss_get_sentmap_expiration_time(loss, max_ack_delay);
 
-    /* Retire entries older than the time specified, unless the connection is alive and the number of packets in the sentmap is
-     * below 32 packets. This exception (the threshold of 32) exists to be capable of recognizing excessively late-ACKs when under
-     * heavy loss; in such case, 32 is more than enough, yet small enough that the memory footprint does not matter. */
+    /* retain 31 records on a live connection to recognize late ACKs even after heavy loss */
     const quicly_sent_packet_t *sent;
     quicly_error_t ret;
-    while ((sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
-        if (!is_closing && loss->sentmap.num_packets < 32)
-            break;
+    while ((is_closing || loss->sentmap.num_packets >= 32) && (sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
         if (sent->cc_bytes_in_flight != 0) {
-            /* cannot retire packets with cc_bytes_in_flight, but we may find retirable ones later in the map */
+            /* later losses in a different packet number space can already be eligible for retirement */
             quicly_sentmap_skip(iter);
             continue;
         }
@@ -48,68 +41,12 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
             return ret;
     }
 
-    /* rewind iter to the head of the sentmap, before returning it to the caller */
     quicly_sentmap_init_iter(&loss->sentmap, iter);
-
-    /* ACK history older than the sentmap can no longer be between two packets considered by persistent-congestion detection. */
-    if (loss->persistent_congestion.acked_packets.num_ranges != 0) {
-        sent = quicly_sentmap_get(iter);
-        if (sent->packet_number == UINT64_MAX) {
-            quicly_ranges_clear(&loss->persistent_congestion.acked_packets);
-        } else if ((ret = quicly_ranges_subtract(&loss->persistent_congestion.acked_packets, 0, sent->packet_number)) != 0) {
-            return ret;
-        }
-    }
-
     return 0;
 }
 
-static int has_ack_between(const quicly_loss_t *loss, size_t *range_index, uint64_t start_pn, uint64_t end_pn)
-{
-    while (*range_index != loss->persistent_congestion.acked_packets.num_ranges &&
-           loss->persistent_congestion.acked_packets.ranges[*range_index].end <= start_pn + 1)
-        ++*range_index;
-    return *range_index != loss->persistent_congestion.acked_packets.num_ranges &&
-           loss->persistent_congestion.acked_packets.ranges[*range_index].start < end_pn;
-}
-
-static void detect_persistent_congestion(quicly_loss_t *loss, uint64_t max_lost_pn, uint32_t max_ack_delay,
-                                         quicly_loss_on_persistent_congestion_cb on_persistent_congestion)
-{
-    double start_at = INFINITY;
-    uint64_t previous_lost_pn = UINT64_MAX;
-    int detected = 0;
-    size_t ack_range_index = 0;
-    quicly_sentmap_iter_t iter;
-    const quicly_sent_packet_t *sent;
-    double congestion_period = 3 * quicly_rtt_get_pto(&loss->rtt, max_ack_delay, loss->conf->min_pto);
-
-    quicly_sentmap_init_iter(&loss->sentmap, &iter);
-    while ((sent = quicly_sentmap_get(&iter))->packet_number <= max_lost_pn) {
-        if (sent->packet_number >= loss->persistent_congestion.first_rtt_sample_pn && sent->ack_eliciting &&
-            !sent->is_pmtud_probe && sent->cc_bytes_in_flight == 0) {
-            /* ACKed entries have already left the sentmap, so consult the retained ACK history for gaps. An outstanding packet
-             * does not interrupt the period; RFC 9002 Section 7.6.2 only excludes periods containing an acknowledged packet. */
-            if (start_at == INFINITY || has_ack_between(loss, &ack_range_index, previous_lost_pn, sent->packet_number))
-                start_at = sent->sent_at;
-            previous_lost_pn = sent->packet_number;
-            if (start_at < sent->sent_at && sent->sent_at - start_at >= congestion_period)
-                detected = 1;
-        }
-        quicly_sentmap_skip(&iter);
-    }
-
-    if (detected) {
-        /* advance past all lost packets so far so this congestion period is not reported again */
-        loss->persistent_congestion.first_rtt_sample_pn = previous_lost_pn + 1;
-        if (on_persistent_congestion != NULL)
-            on_persistent_congestion(loss);
-    }
-}
-
-quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *loss, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
-                                                 quicly_loss_on_detect_cb on_loss_detected,
-                                                 quicly_loss_on_persistent_congestion_cb on_persistent_congestion)
+quicly_error_t quicly_loss_detect_loss(quicly_loss_t *loss, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
+                                       quicly_loss_on_detect_cb on_loss_detected)
 {
     /* This function ensures that the value returned in loss_time is when the next application timer should be set for loss
      * detection. if no timer is required, loss_time is set to INT64_MAX. */
@@ -121,10 +58,8 @@ quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *loss, int64_t no
     quicly_sentmap_iter_t iter;
     const quicly_sent_packet_t *sent;
     quicly_error_t ret;
-    uint64_t max_lost_pn = UINT64_MAX;
-    int newly_lost_ack_eliciting = 0;
 
-    /* Share the deadline calculation between loss detection and timer scheduling to keep floating-point rounding consistent. */
+    /* share the deadline calculation between loss detection and timer scheduling to keep floating-point rounding consistent */
 #define LOSS_DEADLINE(sent) ((sent)->sent_at + delay_until_lost)
 #define CHECK_TIME_THRESHOLD(sent) (LOSS_DEADLINE(sent) <= now)
 #define CHECK_PACKET_THRESHOLD(sent)                                                                                               \
@@ -141,12 +76,7 @@ quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *loss, int64_t no
     while ((sent = quicly_sentmap_get(&iter))->packet_number != UINT64_MAX) {
         int64_t largest_acked_signed = loss->largest_acked_packet_plus1.per_epoch[sent->ack_epoch] - 1;
         if ((int64_t)sent->packet_number < largest_acked_signed && (CHECK_TIME_THRESHOLD(sent) || CHECK_PACKET_THRESHOLD(sent))) {
-            if (sent->ack_eliciting)
-                max_lost_pn = sent->packet_number;
             if (sent->cc_bytes_in_flight != 0) {
-                if (sent->ack_eliciting && !sent->is_pmtud_probe &&
-                    loss->persistent_congestion.first_rtt_sample_pn <= sent->packet_number)
-                    newly_lost_ack_eliciting = 1;
                 const quicly_sentmap_iter_t *previous_iter = loss->on_loss_iter;
                 loss->on_loss_iter = &iter;
                 on_loss_detected(loss, sent, !CHECK_PACKET_THRESHOLD(sent));
@@ -161,8 +91,6 @@ quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *loss, int64_t no
              * continue on to calculating the loss time. Otherwise, iterate through the entire sentmap. */
             if (is_1rtt_only)
                 break;
-            if (sent->ack_eliciting && sent->cc_bytes_in_flight == 0)
-                max_lost_pn = sent->packet_number;
             quicly_sentmap_skip(&iter);
         }
     }
@@ -188,14 +116,5 @@ quicly_error_t quicly_loss_detect_loss_after_ack(quicly_loss_t *loss, int64_t no
 
 #undef LOSS_DEADLINE
 
-    if (newly_lost_ack_eliciting)
-        detect_persistent_congestion(loss, max_lost_pn, max_ack_delay, on_persistent_congestion);
-
     return 0;
-}
-
-quicly_error_t quicly_loss_detect_loss(quicly_loss_t *loss, int64_t now, uint32_t max_ack_delay, int is_1rtt_only,
-                                       quicly_loss_on_detect_cb on_loss_detected)
-{
-    return quicly_loss_detect_loss_after_ack(loss, now, max_ack_delay, is_1rtt_only, on_loss_detected, NULL);
 }

@@ -1327,10 +1327,10 @@ static void usage(const char *cmd)
            "  -k key-file               specifies the credentials to be used for running the\n"
            "                            server. If omitted, the command runs as a client.\n"
            "  -C <algo>[:<iw>[:<p>]]    specifies the congestion control algorithm (\"reno\"\n"
-           "                            (default), \"cubic\", \"cubic-legacy\", \"pico\", or\n"
-           "                            \"cuback\", \"bbr\"), as well as initial congestion window size\n"
-           "                            (in packets, default: 10) and use of pacing.\n"
-           "                            BBR requires pacing (e.g., -C bbr:10:p).\n"
+           "                            (default), \"cubic\", \"cubic-legacy\", \"pico\",\n"
+           "                            \"cuback\", or \"bbr\"), as well as initial congestion\n"
+           "                            window size (in packets, default: 10) and use of\n"
+           "                            pacing. BBR automatically enables pacing.\n"
            "  -d draft-number           specifies the draft version number to be used (e.g.,\n"
            "                            29)\n"
            "  --disable-ecn             turns off ECN support (default is on)\n"
@@ -2082,8 +2082,8 @@ int main(int argc, char **argv)
     argc -= optind;
     argv += optind;
 
-    if (ctx.egress[0].cc.init_cc == &quicly_cc_bbr_init && (!ctx.egress[0].pacing || ctx.egress[0].ecn == QUICLY_ECN_MODE_L4S)) {
-        fprintf(stderr, "BBR requires pacing and does not support L4S (use -C bbr:10:p)\n");
+    if (ctx.egress[0].cc.init_cc == &quicly_cc_bbr_init && ctx.egress[0].ecn == QUICLY_ECN_MODE_L4S) {
+        fprintf(stderr, "BBR does not support L4S\n");
         return 1;
     }
 
