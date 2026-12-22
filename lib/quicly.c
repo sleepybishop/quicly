@@ -11418,6 +11418,12 @@ int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_st
         return -1;
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
     quicly_path_space_t *ps = path->path_space;
+    int cc_limited = ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd;
+    if (!cc_limited && ps->recovery->pacer != NULL && ps->recovery->pacer->bytes_sent != 0) {
+        lock_now(conn, 1);
+        cc_limited = pacer_can_send_at(ps) > conn->stash.now;
+        unlock_now(conn);
+    }
     *stats = (quicly_path_stats_t){
         .path_index = path_index,
         .path_id = path->path_id,
@@ -11444,6 +11450,7 @@ int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_st
         .probe_only = path->probe_only,
         .abandoned = path->abandoned || ps->abandon_deferred,
         .validated = path->initial ? conn->super.remote.address_validation.validated != 0 : path->validated != 0,
+        .cc_limited = cc_limited,
     };
     return 0;
 }

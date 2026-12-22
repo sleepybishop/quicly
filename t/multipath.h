@@ -1617,12 +1617,16 @@ static void test_multipath_custom_recovery(void)
         uint32_t cwnd = ps->recovery->cc.cwnd;
         ps->recovery->cc.cwnd = 0;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
+        ok(quicly_get_path_stats(f.client, 1, &h) == 0 && h.cc_limited);
         ps->recovery->cc.cwnd = cwnd;
+        ok(quicly_get_path_stats(f.client, 1, &h) == 0 && !h.cc_limited);
         ps->recovery->pacer->at = quic_now;
         ps->recovery->pacer->bytes_sent = (size_t)get_pacing(ps).bytes_per_msec * 100 + 20 * ps->recovery->max_udp_payload_size;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 0 && quicly_get_first_timeout(f.client) > quic_now);
+        ok(quicly_get_path_stats(f.client, 1, &h) == 0 && h.cc_limited);
         ps->recovery->loss.alarm_at = quic_now;
         ok(custom_recovery_transmit(f.client, f.server, 0, 1) == 1 && multipath_received_length(f.server, stream->stream_id) == 0);
+        ok(quicly_get_path_stats(f.client, 1, &h) == 0 && h.cc_limited);
 
         f.server_policy.eligible = 2;
         struct st_quicly_conn_path_t *srv_path = get_path(f.server, 1);
