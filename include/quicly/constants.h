@@ -44,6 +44,9 @@ extern "C" {
  * - maximum number of connection IDs we issue to the remote peer at a moment
  */
 #define QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT 4
+#ifndef QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS
+#define QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS 64
+#endif
 /* maximum concurrent multipath path spaces per connection */
 #ifndef QUICLY_MAX_PATHS
 #define QUICLY_MAX_PATHS 8
