@@ -174,6 +174,10 @@ struct st_quicly_sent_t {
             uint32_t path_id;
             uint64_t sequence;
         } retire_connection_id;
+        struct {
+            uint64_t token;
+            size_t path_index;
+        } datagram_scheduler;
     } data;
 };
 
@@ -236,6 +240,10 @@ struct st_quicly_sentmap_t {
      * is non-NULL between prepare and commit, pointing to the packet header that is being written to
      */
     quicly_sent_t *_pending_packet;
+    /** sentmap event currently being dispatched inside quicly_sentmap_update */
+    quicly_sentmap_event_t current_event;
+    /** optional callback notified on every sentmap event even after PTO clears frames_in_flight */
+    quicly_sent_acked_cb always_notify_cb;
 };
 
 typedef struct st_quicly_sentmap_iter_t {

@@ -390,19 +390,16 @@ static quicly_error_t default_stream_scheduler_do_send(quicly_stream_scheduler_t
             continue;
         }
         /* send! */
-        if ((ret = quicly_send_stream(stream, s)) != 0) {
-            /* FIXME Stop quicly_send_stream emitting SENDBUF_FULL (happens when CWND is congested). Otherwise, we need to make
-             * adjustments to the scheduler after popping a stream */
-            if (ret == QUICLY_ERROR_SENDBUF_FULL) {
-                assert(quicly_stream_can_send(stream, 1));
-                link_stream(sched, stream, conn_is_blocked);
-            }
+        ret = quicly_send_stream(stream, s);
+        /* committing a DATAGRAM during frame allocation can reset this stream or close the connection */
+        if ((ret != 0 && ret != QUICLY_ERROR_SENDBUF_FULL) || quicly_get_state(conn) >= QUICLY_STATE_CLOSING)
             break;
-        }
-        /* reschedule */
+        /* recheck sendability even on buffer exhaustion, as we already popped the stream */
         conn_is_blocked = quicly_is_blocked(conn);
         if (quicly_stream_can_send(stream, 1))
             link_stream(sched, stream, conn_is_blocked);
+        if (ret != 0)
+            break;
     }
 
     return ret;

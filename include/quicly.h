@@ -148,6 +148,38 @@ typedef struct st_quicly_path_scheduler_t {
 
 extern quicly_path_scheduler_t quicly_default_path_scheduler;
 
+typedef struct st_quicly_datagram_packetized_t {
+    uint64_t token;
+    size_t packet_index;
+    size_t first_byte_at;
+    size_t payload_from;
+    size_t payload_offset;
+    size_t payload_len;
+    size_t packet_len;
+    uint8_t has_stream_frames : 1;
+    uint8_t has_other_datagram_frames : 1;
+} quicly_datagram_packetized_t;
+
+/* optional pull-based datagram provider and packetization commit observer */
+typedef struct st_quicly_datagram_scheduler_t {
+    int (*can_send)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, size_t max_payload_size);
+    int (*peek)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, size_t max_payload_size,
+                size_t *out_payload_len, uint64_t *out_token, int *out_isolate_packet);
+    int (*write)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token, uint8_t *dst,
+                 size_t payload_len);
+    void (*commit)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                   const quicly_datagram_packetized_t *records, size_t num_records);
+    void (*abandon)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index,
+                    const quicly_datagram_packetized_t *records, size_t num_records);
+    size_t (*count_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
+    /* discards provider state for path_index, or all paths on connection teardown when path_index == SIZE_MAX */
+    void (*discard_path)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
+    /* optional sentmap callback receiving the exact sentmap event (ACKED, PTO, LOST, EXPIRED);
+     * not invoked during quicly_free() where discard_path(SIZE_MAX) tears down scheduler state */
+    void (*on_acked)(struct st_quicly_datagram_scheduler_t *sched, quicly_conn_t *conn, size_t path_index, uint64_t token,
+                     quicly_sentmap_event_t event);
+} quicly_datagram_scheduler_t;
+
 /**
  * called when stream is being open. Application is expected to create it's corresponding state and tie it to stream->data.
  */
@@ -400,6 +432,8 @@ struct st_quicly_context_t {
      * callbacks for scheduling multipath datagrams
      */
     quicly_path_scheduler_t *path_scheduler;
+    /* optional pull provider for application datagrams */
+    quicly_datagram_scheduler_t *datagram_scheduler;
     /**
      * callback for receiving datagram frame
      */
@@ -1721,6 +1755,10 @@ void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, pt
 int quicly_has_datagram_frames(quicly_conn_t *conn);
 /* returns the current path/peer framing limit for one DATAGRAM payload, or zero if unavailable */
 size_t quicly_get_datagram_payload_limit(quicly_conn_t *conn, size_t path_index);
+/* returns the path/peer framing ceiling for one DATAGRAM payload independent of queue occupancy */
+size_t quicly_get_datagram_frame_mtu(quicly_conn_t *conn, size_t path_index);
+/* notifies CC and ratemeter when an external datagram pull provider changes queue state */
+void quicly_datagram_scheduler_notify(quicly_conn_t *conn, size_t path_index);
 /* discards locally queued DATAGRAM frames on the specified path before send */
 void quicly_discard_datagram_frames(quicly_conn_t *conn, size_t path_index);
 /**

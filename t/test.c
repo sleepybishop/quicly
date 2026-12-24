@@ -4018,6 +4018,9 @@ int main(int argc, char **argv)
     subtest("simple", test_simple);
     subtest("datagram-queue", test_datagram_queue);
     subtest("datagram-congestion", test_datagram_congestion);
+    subtest("datagram-scheduler", test_datagram_scheduler);
+    subtest("datagram-commit-close", test_datagram_commit_close);
+    subtest("datagram-scheduler-regressions", test_datagram_scheduler_regressions);
     subtest("stream-concurrency", test_stream_concurrency);
     subtest("lossy", test_lossy_isolated);
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
