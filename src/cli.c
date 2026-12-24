@@ -1205,7 +1205,10 @@ int save_session(const quicly_transport_parameters_t *transport_params)
     ptls_buffer_push_block(&buf, 2, { ptls_buffer_pushv(&buf, session_info.address_token.base, session_info.address_token.len); });
     ptls_buffer_push_block(&buf, 2, { ptls_buffer_pushv(&buf, session_info.tls_ticket.base, session_info.tls_ticket.len); });
     ptls_buffer_push_block(&buf, 2, {
-        if ((ret = quicly_encode_transport_parameter_list(&buf, transport_params, NULL, NULL, NULL, NULL, 0)) != 0)
+        /* ACK frequency support must be advertised again on each connection. */
+        quicly_transport_parameters_t remembered = *transport_params;
+        remembered.min_ack_delay_usec = UINT64_MAX;
+        if ((ret = quicly_encode_transport_parameter_list(&buf, &remembered, NULL, NULL, NULL, NULL, 0)) != 0)
             goto Exit;
     });
 

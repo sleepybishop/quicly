@@ -131,6 +131,10 @@ struct st_quicly_pn_space_t {
      */
     uint64_t next_expected_packet_number;
     /**
+     * receipt time of the first ACK-eliciting packet since the last ACK (valid when unacked_count != 0)
+     */
+    double first_unacked_received_at;
+    /**
      * number of ACK-eliciting packets that have not been ACKed yet
      */
     uint32_t unacked_count;
@@ -142,6 +146,10 @@ struct st_quicly_pn_space_t {
      * ECN in the order of ECT(0), ECT(1), CE
      */
     uint64_t ecn_counts[3];
+    /**
+     * maximum delay before sending an ACK, in milliseconds
+     */
+    double max_ack_delay;
     /**
      * maximum number of ACK-eliciting packets to be queued before sending an ACK
      */
@@ -330,6 +338,7 @@ struct st_quicly_conn_t {
          */
         struct {
             uint64_t next_sequence;
+            uint64_t min_delay_usec; /* local transport parameter advertised during the handshake */
         } ack_frequency;
     } ingress;
     /**
@@ -1739,10 +1748,12 @@ static struct st_quicly_pn_space_t *alloc_pn_space(size_t sz, uint32_t packet_to
     quicly_ranges_init(&space->ack_queue);
     space->largest_pn_received_at = INFINITY;
     space->next_expected_packet_number = 0;
+    space->first_unacked_received_at = NAN;
     space->unacked_count = 0;
     space->prior_ecn = 0;
     for (size_t i = 0; i < PTLS_ELEMENTSOF(space->ecn_counts); ++i)
         space->ecn_counts[i] = 0;
+    space->max_ack_delay = QUICLY_DELAYED_ACK_TIMEOUT;
     space->packet_tolerance = packet_tolerance;
     space->reordering_threshold = 1;
     space->largest_acked_unacked = 0;
@@ -1908,7 +1919,8 @@ static quicly_error_t record_receipt(struct st_quicly_pn_space_t *space, uint64_
 
     /* if the received packet is ack-eliciting, update / schedule transmission of ACK */
     if (!is_ack_only) {
-        space->unacked_count++;
+        if (space->unacked_count++ == 0)
+            space->first_unacked_received_at = received_at;
         if (space->unacked_count >= space->packet_tolerance)
             ack_now = 1;
     }
@@ -1916,7 +1928,7 @@ static quicly_error_t record_receipt(struct st_quicly_pn_space_t *space, uint64_
     if (ack_now) {
         *send_ack_at = received_at;
     } else if (*send_ack_at == INT64_MAX && space->unacked_count != 0) {
-        *send_ack_at = received_at + QUICLY_DELAYED_ACK_TIMEOUT;
+        *send_ack_at = received_at + space->max_ack_delay;
     }
 
     space->prior_ecn = ecn;
@@ -2561,9 +2573,10 @@ static quicly_error_t apply_stream_frame(quicly_stream_t *stream, quicly_stream_
     return 0;
 }
 
-int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
+static int encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
                                            const quicly_cid_t *original_dcid, const quicly_cid_t *initial_scid,
-                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by)
+                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by,
+                                           uint64_t *advertised_min_ack_delay_usec)
 {
     int ret;
 
@@ -2611,11 +2624,17 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
                 { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_ACK_DELAY_EXPONENT); });
     if (QUICLY_LOCAL_MAX_ACK_DELAY != QUICLY_DEFAULT_MAX_ACK_DELAY)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MAX_ACK_DELAY, { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_MAX_ACK_DELAY); });
-    if (params->min_ack_delay_usec != UINT64_MAX) {
-        /* TODO consider the value we should advertise. */
-        PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MIN_ACK_DELAY,
-                { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_MAX_ACK_DELAY * 1000 /* in microseconds */); });
+    uint64_t min_ack_delay_usec = params->min_ack_delay_usec;
+    if (min_ack_delay_usec != UINT64_MAX) {
+        /* Historically any finite value enabled the extension, including zero in H2O. */
+        if (min_ack_delay_usec == 0)
+            min_ack_delay_usec = 1000;
+        else if (min_ack_delay_usec > QUICLY_LOCAL_MAX_ACK_DELAY * 1000)
+            min_ack_delay_usec = QUICLY_LOCAL_MAX_ACK_DELAY * 1000;
+        PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MIN_ACK_DELAY, { ptls_buffer_push_quicint(buf, min_ack_delay_usec); });
     }
+    if (advertised_min_ack_delay_usec != NULL)
+        *advertised_min_ack_delay_usec = min_ack_delay_usec;
     if (params->disable_active_migration)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_DISABLE_ACTIVE_MIGRATION, {});
     if (params->reset_stream_at)
@@ -2641,6 +2660,14 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
     ret = 0;
 Exit:
     return ret;
+}
+
+int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_transport_parameters_t *params,
+                                           const quicly_cid_t *original_dcid, const quicly_cid_t *initial_scid,
+                                           const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by)
+{
+    return encode_transport_parameter_list(buf, params, original_dcid, initial_scid, retry_scid, stateless_reset_token, expand_by,
+                                           NULL);
 }
 
 /**
@@ -3156,9 +3183,10 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
 
     /* handshake (we always encode authentication CIDs, as we do not (yet) regenerate ClientHello when receiving Retry) */
     ptls_buffer_init(&conn->crypto.transport_params.buf, "", 0);
-    if ((ret = quicly_encode_transport_parameter_list(
+    if ((ret = encode_transport_parameter_list(
              &conn->crypto.transport_params.buf, &conn->super.ctx->transport_params, NULL, &conn->super.local.cid_set.cids[0].cid,
-             NULL, NULL, conn->super.ctx->expand_client_hello ? conn->super.ctx->initial_egress_max_udp_payload_size : 0)) != 0)
+             NULL, NULL, conn->super.ctx->expand_client_hello ? conn->super.ctx->initial_egress_max_udp_payload_size : 0,
+             &conn->ingress.ack_frequency.min_delay_usec)) != 0)
         goto Exit;
     conn->crypto.transport_params.ext[0] =
         (ptls_raw_extension_t){get_transport_parameters_extension_id(conn->super.version),
@@ -3256,12 +3284,13 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
     assert(properties->additional_extensions == NULL);
     ptls_buffer_init(&conn->crypto.transport_params.buf, "", 0);
     assert(conn->super.local.cid_set.cids[0].sequence == 0 && "make sure that local_cid is in expected state before sending SRT");
-    if ((ret = quicly_encode_transport_parameter_list(
+    if ((ret = encode_transport_parameter_list(
              &conn->crypto.transport_params.buf, &conn->super.ctx->transport_params,
              needs_cid_auth(conn) || is_retry(conn) ? &conn->super.original_dcid : NULL,
              needs_cid_auth(conn) ? &conn->super.local.cid_set.cids[0].cid : NULL,
              needs_cid_auth(conn) && is_retry(conn) ? &conn->retry_scid : NULL,
-             conn->super.ctx->cid_encryptor != NULL ? conn->super.local.cid_set.cids[0].stateless_reset_token : NULL, 0)) != 0)
+             conn->super.ctx->cid_encryptor != NULL ? conn->super.local.cid_set.cids[0].stateless_reset_token : NULL, 0,
+             &conn->ingress.ack_frequency.min_delay_usec)) != 0)
         goto Exit;
     properties->additional_extensions = conn->crypto.transport_params.ext;
     conn->crypto.transport_params.ext[0] =
@@ -7471,7 +7500,7 @@ static quicly_error_t handle_ack_frequency_frame(quicly_conn_t *conn, struct st_
     quicly_error_t ret;
 
     /* recognize the frame only when the support has been advertised */
-    if (conn->super.ctx->transport_params.min_ack_delay_usec == UINT64_MAX)
+    if (conn->ingress.ack_frequency.min_delay_usec == UINT64_MAX)
         return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
 
     if ((ret = quicly_decode_ack_frequency_frame(&state->src, state->end, &frame)) != 0)
@@ -7486,18 +7515,23 @@ static quicly_error_t handle_ack_frequency_frame(quicly_conn_t *conn, struct st_
         PTLS_LOG_ELEMENT_NUMBER(reordering_threshold, frame.reordering_threshold);
     });
 
-    /* Reject Request Max Ack Delay below our TP.min_ack_delay (which is at the moment equal to LOCAL_MAX_ACK_DELAY). */
-    if (frame.max_ack_delay < QUICLY_LOCAL_MAX_ACK_DELAY * 1000 || frame.max_ack_delay >= (1 << 14) * 1000)
+    /* reject requested max_ack_delay outside [TP.min_ack_delay, 2^14 ms) */
+    if (frame.max_ack_delay < conn->ingress.ack_frequency.min_delay_usec || frame.max_ack_delay >= (1 << 14) * 1000)
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
-    // TODO: use received frame.max_ack_delay. We currently use a constant (25 ms) and
-    // ignore the value set by our transport parameter (see max_ack_delay field comment).
-
     if (frame.sequence >= conn->ingress.ack_frequency.next_sequence) {
+        struct st_quicly_pn_space_t *space = &conn->application->super;
         conn->ingress.ack_frequency.next_sequence = frame.sequence + 1;
-        conn->application->super.packet_tolerance =
+        space->packet_tolerance =
             (uint32_t)(frame.packet_tolerance < QUICLY_MAX_PACKET_TOLERANCE ? frame.packet_tolerance : QUICLY_MAX_PACKET_TOLERANCE);
-        conn->application->super.reordering_threshold = frame.reordering_threshold;
+        space->max_ack_delay = frame.max_ack_delay / 1000.0;
+        space->reordering_threshold = (uint32_t)(frame.reordering_threshold < UINT32_MAX ? frame.reordering_threshold : UINT32_MAX);
+        /* shorten pending ACK deadline without postponing an earlier or immediate ACK */
+        if (space->unacked_count != 0) {
+            int64_t send_ack_at = space->first_unacked_received_at + space->max_ack_delay;
+            if (send_ack_at < conn->egress.send_ack_at)
+                conn->egress.send_ack_at = send_ack_at;
+        }
     }
 
     return 0;
@@ -7506,7 +7540,7 @@ static quicly_error_t handle_ack_frequency_frame(quicly_conn_t *conn, struct st_
 static quicly_error_t handle_immediate_ack_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
 {
     /* recognize the frame only when the support has been advertised */
-    if (conn->super.ctx->transport_params.min_ack_delay_usec == UINT64_MAX)
+    if (conn->ingress.ack_frequency.min_delay_usec == UINT64_MAX)
         return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
     conn->egress.send_ack_at = conn->stash.now;
     return 0;
