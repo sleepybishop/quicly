@@ -67,6 +67,9 @@
 #define QUICLY_TRANSPORT_PARAMETER_ID_MAX_DATAGRAM_FRAME_SIZE 32
 #define QUICLY_TRANSPORT_PARAMETER_ID_MIN_ACK_DELAY 0xff04de1b
 #define QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_PATH_ID 0x3e
+#if QUICLY_HAVE_FLEXICAST
+#define QUICLY_TRANSPORT_PARAMETER_ID_FLEXICAST_SUPPORT 0xedf3
+#endif
 
 /**
  * maximum size of token that quicly accepts
@@ -387,6 +390,57 @@ struct st_quicly_delayed_packet_t {
     uint8_t bytes[1];
 };
 
+#if QUICLY_HAVE_FLEXICAST
+typedef struct st_quicly_flexicast_control_t {
+    struct st_quicly_flexicast_control_t *next;
+    uint64_t id;
+    uint64_t generation;
+    uint64_t type;
+    uint64_t key_sequence;
+    size_t encoded_size;
+    quicly_flexicast_flow_id_t flow_id;
+    struct {
+        uint64_t ack_path_id;
+        int64_t queued_at;
+        uint64_t delay;
+        size_t offset;
+    } ack;
+    quicly_sender_state_t sender;
+    uint8_t state_action;
+    uint8_t encoded[1];
+} quicly_flexicast_control_t;
+
+typedef struct st_quicly_flexicast_ack_binding_t {
+    struct st_quicly_flexicast_ack_binding_t *next;
+    uint64_t ack_path_id;
+    uint64_t first_control_id;
+    uint64_t largest_sent_key_sequence;
+    int64_t key_sent_at;
+    uint64_t largest_acked_key_sequence;
+    quicly_flexicast_flow_id_t flow_id;
+} quicly_flexicast_ack_binding_t;
+
+typedef struct st_quicly_flexicast_flow_seq_t {
+    struct st_quicly_flexicast_flow_seq_t *next;
+    quicly_flexicast_flow_id_t flow_id;
+    uint64_t next_announce_seq;
+    uint64_t next_state_seq;
+    uint64_t next_key_seq;
+} quicly_flexicast_flow_seq_t;
+
+typedef struct st_quicly_flexicast_control_state_t {
+    quicly_flexicast_control_t *head;
+    quicly_flexicast_control_t **tail_ref;
+    quicly_flexicast_ack_binding_t *bindings;
+    quicly_flexicast_flow_seq_t *flow_seqs;
+    quicly_ranges_t retired_ack_paths;
+    uint64_t next_id;
+    size_t count;
+    size_t num_bindings;
+    size_t num_flow_seqs;
+} quicly_flexicast_control_state_t;
+#endif
+
 struct st_quicly_conn_t {
     struct _st_quicly_conn_public_t super;
     quicly_path_space_t path_space_0;
@@ -397,6 +451,10 @@ struct st_quicly_conn_t {
     quicly_address_t local_handshake_address;
     quicly_local_cid_alloc_t cid_tag_alloc;
     uint8_t local_multipath_enabled : 1;
+#if QUICLY_HAVE_FLEXICAST
+    uint8_t local_flexicast_ipv4 : 1;
+    uint8_t local_flexicast_ipv6 : 1;
+#endif
     /**
      * the initial context
      */
@@ -523,6 +581,9 @@ struct st_quicly_conn_t {
             quicly_sender_state_t sender;
             uint64_t max_path_id;
         } paths_blocked;
+#if QUICLY_HAVE_FLEXICAST
+        quicly_flexicast_control_state_t *flexicast_control;
+#endif
         /**
          * bit vector indicating if there's any pending crypto data (the insignificant 4 bits), or other non-stream data
          */
@@ -753,10 +814,10 @@ static quicly_error_t mark_path_id_abandoned(quicly_conn_t *conn, uint32_t path_
     return 0;
 }
 
-static uint64_t skip_abandoned_path_ids(const quicly_conn_t *conn, uint64_t path_id, size_t *range_idx)
+static uint64_t skip_range_ids(const quicly_ranges_t *ranges, uint64_t path_id, size_t *range_idx)
 {
-    while (*range_idx < conn->abandoned_paths.num_ranges) {
-        const quicly_range_t *r = &conn->abandoned_paths.ranges[*range_idx];
+    while (*range_idx < ranges->num_ranges) {
+        const quicly_range_t *r = &ranges->ranges[*range_idx];
         if (path_id < r->start)
             break;
         if (path_id < r->end) {
@@ -769,6 +830,11 @@ static uint64_t skip_abandoned_path_ids(const quicly_conn_t *conn, uint64_t path
     return path_id;
 }
 
+static uint64_t skip_abandoned_path_ids(const quicly_conn_t *conn, uint64_t path_id, size_t *range_idx)
+{
+    return skip_range_ids(&conn->abandoned_paths, path_id, range_idx);
+}
+
 static inline int local_multipath_enabled(const quicly_transport_parameters_t *params)
 {
     return params->enable_multipath || params->initial_max_path_id != 0;
@@ -779,6 +845,723 @@ int quicly_is_multipath(quicly_conn_t *conn)
     return conn->local_multipath_enabled && conn->super.remote.transport_params.enable_multipath &&
            conn->super.version == QUICLY_PROTOCOL_VERSION_1;
 }
+
+#if QUICLY_HAVE_FLEXICAST
+int quicly_flexicast_supports_ip_version(quicly_conn_t *conn, uint8_t ip_version)
+{
+    if (conn == NULL || !quicly_is_multipath(conn))
+        return 0;
+    switch (ip_version) {
+    case 4:
+        return conn->local_flexicast_ipv4 && conn->super.remote.transport_params.flexicast_support.ipv4;
+    case 6:
+        return conn->local_flexicast_ipv6 && conn->super.remote.transport_params.flexicast_support.ipv6;
+    default:
+        return 0;
+    }
+}
+
+int quicly_flexicast_is_negotiated(quicly_conn_t *conn)
+{
+    return conn != NULL && quicly_is_multipath(conn) &&
+           ((conn->local_flexicast_ipv4 && conn->super.remote.transport_params.flexicast_support.ipv4) ||
+            (conn->local_flexicast_ipv6 && conn->super.remote.transport_params.flexicast_support.ipv6));
+}
+
+#define QUICLY_MAX_FLEXICAST_CONTROL_PAYLOAD                                                                                       \
+    (QUICLY_MIN_CLIENT_INITIAL_SIZE - (1 + QUICLY_MAX_CID_LEN_V1 + QUICLY_SEND_PN_SIZE + QUICLY_AEAD_TAG_SIZE))
+
+static quicly_error_t ensure_flexicast_control_state(quicly_conn_t *conn)
+{
+    if (conn->egress.flexicast_control == NULL) {
+        if ((conn->egress.flexicast_control = calloc(1, sizeof(*conn->egress.flexicast_control))) == NULL)
+            return PTLS_ERROR_NO_MEMORY;
+        quicly_ranges_init(&conn->egress.flexicast_control->retired_ack_paths);
+    }
+    return 0;
+}
+
+static quicly_flexicast_control_t *flexicast_control_head(const quicly_conn_t *conn)
+{
+    return conn->egress.flexicast_control != NULL ? conn->egress.flexicast_control->head : NULL;
+}
+
+static quicly_flexicast_ack_binding_t *find_flexicast_ack_binding_by_path_id(const quicly_conn_t *conn, uint64_t ack_path_id)
+{
+    if (conn->egress.flexicast_control == NULL)
+        return NULL;
+    for (quicly_flexicast_ack_binding_t *b = conn->egress.flexicast_control->bindings; b != NULL; b = b->next) {
+        if (b->ack_path_id == ack_path_id)
+            return b;
+    }
+    return NULL;
+}
+
+static quicly_flexicast_ack_binding_t *find_flexicast_ack_binding_by_flow_id(const quicly_conn_t *conn,
+                                                                             const quicly_flexicast_flow_id_t *flow_id)
+{
+    if (conn->egress.flexicast_control == NULL)
+        return NULL;
+    for (quicly_flexicast_ack_binding_t *b = conn->egress.flexicast_control->bindings; b != NULL; b = b->next) {
+        if (quicly_flexicast_flow_id_equal(&b->flow_id, flow_id))
+            return b;
+    }
+    return NULL;
+}
+
+static size_t find_retired_ack_slot(const quicly_ranges_t *r, uint64_t path_id)
+{
+    size_t lo = 0, hi = r->num_ranges;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (r->ranges[mid].start <= path_id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static int is_retired_flexicast_ack_path(const quicly_conn_t *conn, uint64_t path_id)
+{
+    if (conn->egress.flexicast_control == NULL)
+        return 0;
+    const quicly_ranges_t *r = &conn->egress.flexicast_control->retired_ack_paths;
+    size_t slot = find_retired_ack_slot(r, path_id);
+    return slot > 0 && path_id < r->ranges[slot - 1].end;
+}
+
+static int retired_ack_path_merges(const quicly_ranges_t *r, uint64_t path_id)
+{
+    size_t slot = find_retired_ack_slot(r, path_id);
+    return (slot > 0 && r->ranges[slot - 1].end == path_id) || (slot < r->num_ranges && path_id + 1 == r->ranges[slot].start);
+}
+
+/* a path adjoining a retired range can only extend or merge ranges, regardless of
+ * unbind order; reserve for remaining bindings and never shrink on a merge */
+static quicly_error_t reserve_retired_flexicast_ack_paths(quicly_flexicast_control_state_t *state, uint64_t candidate_id)
+{
+    quicly_ranges_t *r = &state->retired_ack_paths;
+    size_t needed = r->num_ranges + !retired_ack_path_merges(r, candidate_id);
+    for (const quicly_flexicast_ack_binding_t *b = state->bindings; b != NULL; b = b->next)
+        needed += !retired_ack_path_merges(r, b->ack_path_id);
+    if (needed > QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES)
+        return QUICLY_ERROR_STATE_EXHAUSTION;
+    if (r->capacity >= needed)
+        return 0;
+    size_t capacity = r->capacity * 2;
+    if (capacity < needed)
+        capacity = needed;
+    if (capacity > QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES)
+        capacity = QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES;
+    quicly_range_t *ranges = malloc(capacity * sizeof(*ranges));
+    if (ranges == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    memcpy(ranges, r->ranges, r->num_ranges * sizeof(*ranges));
+    if (r->ranges != &r->_initial)
+        free(r->ranges);
+    r->ranges = ranges;
+    r->capacity = capacity;
+    return 0;
+}
+
+static void retire_flexicast_ack_path(quicly_ranges_t *r, uint64_t path_id)
+{
+    size_t slot = find_retired_ack_slot(r, path_id);
+    int left = slot > 0 && r->ranges[slot - 1].end == path_id;
+    int right = slot < r->num_ranges && path_id + 1 == r->ranges[slot].start;
+    if (left) {
+        r->ranges[slot - 1].end = right ? r->ranges[slot].end : path_id + 1;
+        if (right) {
+            memmove(r->ranges + slot, r->ranges + slot + 1, (r->num_ranges - slot - 1) * sizeof(*r->ranges));
+            --r->num_ranges;
+        }
+    } else if (right) {
+        r->ranges[slot].start = path_id;
+    } else {
+        assert(r->num_ranges < r->capacity);
+        memmove(r->ranges + slot + 1, r->ranges + slot, (r->num_ranges - slot) * sizeof(*r->ranges));
+        r->ranges[slot] = (quicly_range_t){path_id, path_id + 1};
+        ++r->num_ranges;
+    }
+}
+
+static inline int is_flexicast_ack_path(const quicly_conn_t *conn, uint64_t path_id)
+{
+    return find_flexicast_ack_binding_by_path_id(conn, path_id) != NULL || is_retired_flexicast_ack_path(conn, path_id);
+}
+
+static void free_flexicast_control(quicly_flexicast_control_t *control)
+{
+    if (control == NULL)
+        return;
+    if (control->type == QUICLY_FRAME_TYPE_FC_KEY)
+        ptls_clear_memory(control->encoded, control->encoded_size);
+    free(control);
+}
+
+static void free_flexicast_control_state(quicly_flexicast_control_state_t *state)
+{
+    if (state == NULL)
+        return;
+    while (state->head != NULL) {
+        quicly_flexicast_control_t *control = state->head;
+        state->head = control->next;
+        free_flexicast_control(control);
+    }
+    while (state->bindings != NULL) {
+        quicly_flexicast_ack_binding_t *binding = state->bindings;
+        state->bindings = binding->next;
+        free(binding);
+    }
+    while (state->flow_seqs != NULL) {
+        quicly_flexicast_flow_seq_t *seq = state->flow_seqs;
+        state->flow_seqs = seq->next;
+        free(seq);
+    }
+    quicly_ranges_clear(&state->retired_ack_paths);
+    free(state);
+}
+
+static void arm_flexicast_control_send(quicly_conn_t *conn)
+{
+    if (conn->application != NULL && conn->application->one_rtt_writable)
+        conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+}
+
+static int has_flexicast_control(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t type)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return 0;
+    for (const quicly_flexicast_control_t *c = conn->egress.flexicast_control->head; c != NULL; c = c->next) {
+        if (c->type == type && quicly_flexicast_flow_id_equal(&c->flow_id, flow_id))
+            return 1;
+    }
+    return 0;
+}
+
+static quicly_error_t alloc_flexicast_control(quicly_conn_t *conn, uint64_t type, size_t encoded_size, int replacing,
+                                              quicly_flexicast_control_t **control)
+{
+    if (conn == NULL || !quicly_flexicast_is_negotiated(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if (encoded_size == 0 || encoded_size > QUICLY_MAX_FLEXICAST_CONTROL_PAYLOAD)
+        return PTLS_ERROR_LIBRARY;
+    quicly_error_t ret = ensure_flexicast_control_state(conn);
+    if (ret != 0)
+        return ret;
+    if ((!replacing && conn->egress.flexicast_control->count >= 256) || conn->egress.flexicast_control->next_id == UINT64_MAX)
+        return QUICLY_ERROR_STATE_EXHAUSTION;
+    if ((*control = malloc(offsetof(quicly_flexicast_control_t, encoded) + encoded_size)) == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    (*control)->type = type;
+    (*control)->encoded_size = encoded_size;
+    memset(&(*control)->flow_id, 0, sizeof((*control)->flow_id));
+    memset(&(*control)->ack, 0, sizeof((*control)->ack));
+    return 0;
+}
+
+static quicly_error_t enqueue_flexicast_control(quicly_conn_t *conn, quicly_flexicast_control_t *control)
+{
+    control->next = NULL;
+    control->id = conn->egress.flexicast_control->next_id++;
+    control->generation = 0;
+    control->sender = QUICLY_SENDER_STATE_SEND;
+    if (conn->egress.flexicast_control->tail_ref == NULL)
+        conn->egress.flexicast_control->tail_ref = &conn->egress.flexicast_control->head;
+    *conn->egress.flexicast_control->tail_ref = control;
+    conn->egress.flexicast_control->tail_ref = &control->next;
+    ++conn->egress.flexicast_control->count;
+    arm_flexicast_control_send(conn);
+    return 0;
+}
+
+static void replenish_local_max_path_id(quicly_conn_t *conn);
+
+static quicly_error_t add_flexicast_ack_binding(quicly_conn_t *conn, uint64_t ack_path_id,
+                                                const quicly_flexicast_flow_id_t *flow_id)
+{
+    quicly_error_t ret;
+    if ((ret = ensure_flexicast_control_state(conn)) != 0)
+        return ret;
+    quicly_flexicast_control_state_t *state = conn->egress.flexicast_control;
+    if (state->num_bindings >= QUICLY_MAX_FLEXICAST_ACK_BINDINGS)
+        return QUICLY_ERROR_STATE_EXHAUSTION;
+    if ((ret = reserve_retired_flexicast_ack_paths(state, ack_path_id)) != 0)
+        return ret;
+    quicly_flexicast_ack_binding_t *binding = malloc(sizeof(*binding));
+    if (binding == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    *binding = (quicly_flexicast_ack_binding_t){.next = state->bindings,
+                                                .ack_path_id = ack_path_id,
+                                                .first_control_id = state->next_id,
+                                                .largest_sent_key_sequence = UINT64_MAX,
+                                                .largest_acked_key_sequence = UINT64_MAX,
+                                                .flow_id = *flow_id};
+    state->bindings = binding;
+    ++state->num_bindings;
+    return 0;
+}
+
+quicly_error_t quicly_flexicast_bind_ack_path(quicly_conn_t *conn, uint64_t ack_path_id, const quicly_flexicast_flow_id_t *flow_id)
+{
+    quicly_error_t ret;
+
+    if (conn == NULL || !quicly_flexicast_is_negotiated(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    uint64_t limit = quicly_is_client(conn) ? conn->super.remote.max_path_id : conn->super.local.max_path_id;
+    if (ack_path_id == 0 || ack_path_id > UINT32_MAX || ack_path_id > limit || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return PTLS_ERROR_LIBRARY;
+    if ((ack_path_id <= UINT32_MAX && find_path_space_by_id(conn, (uint32_t)ack_path_id) != NULL) ||
+        path_id_is_abandoned(conn, (uint32_t)ack_path_id) || is_retired_flexicast_ack_path(conn, ack_path_id))
+        return PTLS_ERROR_LIBRARY;
+    quicly_flexicast_ack_binding_t *by_path = find_flexicast_ack_binding_by_path_id(conn, ack_path_id);
+    quicly_flexicast_ack_binding_t *by_flow = find_flexicast_ack_binding_by_flow_id(conn, flow_id);
+    if (by_path != NULL || by_flow != NULL)
+        return by_path == by_flow ? 0 : PTLS_ERROR_LIBRARY;
+    if ((ret = add_flexicast_ack_binding(conn, ack_path_id, flow_id)) != 0)
+        return ret;
+    /* binding an ID inside local.max_path_id consumes a unicast slot; replenish client credit */
+    if (quicly_is_client(conn) && ack_path_id <= conn->super.local.max_path_id)
+        replenish_local_max_path_id(conn);
+    return 0;
+}
+
+quicly_error_t quicly_flexicast_reserve_ack_path(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                                 uint64_t *ack_path_id)
+{
+    quicly_error_t ret;
+
+    if (conn == NULL || quicly_is_client(conn) || !quicly_flexicast_is_negotiated(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if (ack_path_id == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return PTLS_ERROR_LIBRARY;
+    quicly_flexicast_ack_binding_t *existing = find_flexicast_ack_binding_by_flow_id(conn, flow_id);
+    if (existing != NULL) {
+        *ack_path_id = existing->ack_path_id;
+        return 0;
+    }
+
+    /* reuse an unclaimed path_id within local.max_path_id when available, else allocate local.max_path_id + 1 */
+    uint64_t limit = conn->super.local.max_path_id > UINT32_MAX ? UINT32_MAX : conn->super.local.max_path_id;
+    uint64_t candidate = 0;
+    size_t abandoned_idx = 0, retired_idx = 0;
+    const quicly_ranges_t *retired =
+        conn->egress.flexicast_control != NULL ? &conn->egress.flexicast_control->retired_ack_paths : NULL;
+    for (uint64_t pid = 1; pid <= limit; ++pid) {
+        for (;;) {
+            uint64_t next = skip_abandoned_path_ids(conn, pid, &abandoned_idx);
+            if (retired != NULL)
+                next = skip_range_ids(retired, next, &retired_idx);
+            if (next == pid)
+                break;
+            pid = next;
+            if (pid > limit)
+                break;
+        }
+        if (pid > limit)
+            break;
+        if (find_path_space_by_id(conn, (uint32_t)pid) == NULL && find_flexicast_ack_binding_by_path_id(conn, pid) == NULL) {
+            candidate = pid;
+            break;
+        }
+    }
+    if (candidate == 0) {
+        if (limit >= UINT32_MAX)
+            return QUICLY_ERROR_STATE_EXHAUSTION;
+        candidate = limit + 1;
+        /* local.max_path_id bounds all prior unicast/flexicast path IDs */
+        assert(find_path_space_by_id(conn, (uint32_t)candidate) == NULL && !is_flexicast_ack_path(conn, candidate) &&
+               !path_id_is_abandoned(conn, (uint32_t)candidate));
+    }
+
+    if ((ret = add_flexicast_ack_binding(conn, candidate, flow_id)) != 0)
+        return ret;
+
+    if (candidate > conn->super.local.max_path_id) {
+        conn->super.local.max_path_id = candidate;
+        conn->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
+        arm_flexicast_control_send(conn);
+    } else {
+        /* reserving an ID inside local.max_path_id consumes a unicast slot; replenish server credit */
+        uint64_t prev = conn->super.local.max_path_id;
+        replenish_local_max_path_id(conn);
+        if (conn->super.local.max_path_id != prev)
+            arm_flexicast_control_send(conn);
+    }
+    *ack_path_id = candidate;
+    return 0;
+}
+
+static uint64_t count_flexicast_secondary_paths(const quicly_conn_t *conn, uint64_t max_path_id)
+{
+    if (conn->egress.flexicast_control == NULL || max_path_id == 0)
+        return 0;
+    uint64_t count = 0;
+    for (const quicly_flexicast_ack_binding_t *b = conn->egress.flexicast_control->bindings; b != NULL; b = b->next) {
+        if (b->ack_path_id >= 1 && b->ack_path_id <= max_path_id)
+            ++count;
+    }
+    const quicly_ranges_t *retired = &conn->egress.flexicast_control->retired_ack_paths;
+    for (size_t i = 0; i < retired->num_ranges; ++i) {
+        uint64_t s = retired->ranges[i].start < 1 ? 1 : retired->ranges[i].start;
+        uint64_t e = retired->ranges[i].end > max_path_id + 1 ? max_path_id + 1 : retired->ranges[i].end;
+        if (s < e)
+            count += e - s;
+    }
+    return count;
+}
+
+static void cancel_flexicast_control(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t type)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return;
+    quicly_flexicast_control_state_t *state = conn->egress.flexicast_control;
+    for (quicly_flexicast_control_t **ref = &state->head; *ref != NULL;) {
+        quicly_flexicast_control_t *control = *ref;
+        if ((type == UINT64_MAX || control->type == type) && quicly_flexicast_flow_id_equal(&control->flow_id, flow_id)) {
+            *ref = control->next;
+            if (*ref == NULL)
+                state->tail_ref = ref;
+            --state->count;
+            free_flexicast_control(control);
+        } else {
+            ref = &control->next;
+        }
+    }
+}
+
+quicly_error_t quicly_flexicast_unbind_ack_path(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return PTLS_ERROR_LIBRARY;
+    quicly_flexicast_ack_binding_t **bref = &conn->egress.flexicast_control->bindings;
+    while (*bref != NULL && !quicly_flexicast_flow_id_equal(&(*bref)->flow_id, flow_id))
+        bref = &(*bref)->next;
+    if (*bref == NULL)
+        return PTLS_ERROR_LIBRARY;
+    quicly_flexicast_ack_binding_t *binding = *bref;
+    uint64_t ack_path_id = binding->ack_path_id;
+    retire_flexicast_ack_path(&conn->egress.flexicast_control->retired_ack_paths, ack_path_id);
+    *bref = binding->next;
+    --conn->egress.flexicast_control->num_bindings;
+    cancel_flexicast_control(conn, &binding->flow_id, QUICLY_FRAME_TYPE_PATH_ACK);
+    free(binding);
+    return 0;
+}
+
+static quicly_flexicast_flow_seq_t *find_flexicast_flow_seq(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return NULL;
+    for (quicly_flexicast_flow_seq_t *s = conn->egress.flexicast_control->flow_seqs; s != NULL; s = s->next) {
+        if (quicly_flexicast_flow_id_equal(&s->flow_id, flow_id))
+            return s;
+    }
+    return NULL;
+}
+
+static quicly_error_t ensure_flexicast_flow_seq(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                                quicly_flexicast_flow_seq_t **out)
+{
+    quicly_flexicast_flow_seq_t *entry = find_flexicast_flow_seq(conn, flow_id);
+    if (entry != NULL) {
+        *out = entry;
+        return 0;
+    }
+    if (conn->egress.flexicast_control->num_flow_seqs >= QUICLY_MAX_FLEXICAST_FLOW_SEQS)
+        return QUICLY_ERROR_STATE_EXHAUSTION;
+    entry = calloc(1, sizeof(*entry));
+    if (entry == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    entry->flow_id = *flow_id;
+    entry->next = conn->egress.flexicast_control->flow_seqs;
+    conn->egress.flexicast_control->flow_seqs = entry;
+    ++conn->egress.flexicast_control->num_flow_seqs;
+    *out = entry;
+    return 0;
+}
+
+static void record_flexicast_sent_seq(quicly_flexicast_flow_seq_t *entry, uint64_t type, uint64_t seq)
+{
+    uint64_t next_seq = seq < UINT64_MAX ? seq + 1 : UINT64_MAX;
+    if (type == QUICLY_FRAME_TYPE_FC_ANNOUNCE && next_seq > entry->next_announce_seq)
+        entry->next_announce_seq = next_seq;
+    else if (type == QUICLY_FRAME_TYPE_FC_STATE && next_seq > entry->next_state_seq)
+        entry->next_state_seq = next_seq;
+    else if (type == QUICLY_FRAME_TYPE_FC_KEY && next_seq > entry->next_key_seq)
+        entry->next_key_seq = next_seq;
+}
+
+void quicly_flexicast_get_sent_sequences(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                         uint64_t *next_announce_seq, uint64_t *next_state_seq, uint64_t *next_key_seq)
+{
+    const quicly_flexicast_flow_seq_t *entry = find_flexicast_flow_seq(conn, flow_id);
+    if (next_announce_seq != NULL)
+        *next_announce_seq = entry != NULL ? entry->next_announce_seq : 0;
+    if (next_state_seq != NULL)
+        *next_state_seq = entry != NULL ? entry->next_state_seq : 0;
+    if (next_key_seq != NULL)
+        *next_key_seq = entry != NULL ? entry->next_key_seq : 0;
+}
+
+quicly_error_t quicly_flexicast_send_announce(quicly_conn_t *conn, const quicly_flexicast_announce_frame_t *frame)
+{
+    quicly_flexicast_control_t *control;
+    quicly_flexicast_flow_seq_t *seq_entry;
+    quicly_error_t ret;
+
+    if (conn == NULL || frame == NULL || quicly_is_client(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((frame->ip_version == 4 && (!conn->local_flexicast_ipv4 || !conn->super.remote.transport_params.flexicast_support.ipv4)) ||
+        (frame->ip_version == 6 && (!conn->local_flexicast_ipv6 || !conn->super.remote.transport_params.flexicast_support.ipv6)))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = alloc_flexicast_control(conn, QUICLY_FRAME_TYPE_FC_ANNOUNCE, quicly_fc_announce_frame_capacity(frame), 0,
+                                       &control)) != 0)
+        return ret;
+    if ((ret = ensure_flexicast_flow_seq(conn, &frame->flow_id, &seq_entry)) != 0) {
+        free_flexicast_control(control);
+        return ret;
+    }
+    control->flow_id = frame->flow_id;
+    uint8_t *end = quicly_encode_fc_announce_frame(control->encoded, frame);
+    control->encoded_size = (size_t)(end - control->encoded);
+    record_flexicast_sent_seq(seq_entry, QUICLY_FRAME_TYPE_FC_ANNOUNCE, frame->sequence);
+    return enqueue_flexicast_control(conn, control);
+}
+
+void quicly_flexicast_cancel_state(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id)
+{
+    cancel_flexicast_control(conn, flow_id, QUICLY_FRAME_TYPE_FC_STATE);
+}
+
+void quicly_flexicast_cancel_flow_control(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id)
+{
+    cancel_flexicast_control(conn, flow_id, UINT64_MAX);
+}
+
+int quicly_flexicast_has_pending_announce(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id)
+{
+    return has_flexicast_control(conn, flow_id, QUICLY_FRAME_TYPE_FC_ANNOUNCE);
+}
+
+int quicly_flexicast_get_key_sent_at(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t sequence,
+                                     int64_t *sent_at)
+{
+    if (conn == NULL || !quicly_flexicast_flow_id_is_valid(flow_id) || sequence > PTLS_QUICINT_MAX || sent_at == NULL)
+        return 0;
+    const quicly_flexicast_ack_binding_t *binding = find_flexicast_ack_binding_by_flow_id(conn, flow_id);
+    if (binding == NULL || binding->largest_sent_key_sequence != sequence)
+        return 0;
+    *sent_at = binding->key_sent_at;
+    return 1;
+}
+
+int quicly_flexicast_is_key_acked(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t sequence)
+{
+    if (conn == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return 0;
+    const quicly_flexicast_ack_binding_t *binding = find_flexicast_ack_binding_by_flow_id(conn, flow_id);
+    return binding != NULL && binding->largest_acked_key_sequence != UINT64_MAX && binding->largest_acked_key_sequence >= sequence;
+}
+
+static int has_flexicast_state_action(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint8_t action)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return 0;
+    for (const quicly_flexicast_control_t *c = conn->egress.flexicast_control->head; c != NULL; c = c->next) {
+        if (c->type == QUICLY_FRAME_TYPE_FC_STATE && c->state_action == action &&
+            quicly_flexicast_flow_id_equal(&c->flow_id, flow_id))
+            return 1;
+    }
+    return 0;
+}
+
+static void cancel_flexicast_state_action(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint8_t action)
+{
+    if (conn == NULL || conn->egress.flexicast_control == NULL || !quicly_flexicast_flow_id_is_valid(flow_id))
+        return;
+    quicly_flexicast_control_state_t *state = conn->egress.flexicast_control;
+    for (quicly_flexicast_control_t **ref = &state->head; *ref != NULL;) {
+        quicly_flexicast_control_t *control = *ref;
+        if (control->type == QUICLY_FRAME_TYPE_FC_STATE && control->state_action == action &&
+            quicly_flexicast_flow_id_equal(&control->flow_id, flow_id)) {
+            *ref = control->next;
+            if (*ref == NULL)
+                state->tail_ref = ref;
+            --state->count;
+            free_flexicast_control(control);
+        } else {
+            ref = &control->next;
+        }
+    }
+}
+
+quicly_error_t quicly_flexicast_send_state(quicly_conn_t *conn, const quicly_flexicast_state_frame_t *frame)
+{
+    quicly_flexicast_control_t *control;
+    quicly_flexicast_flow_seq_t *seq_entry = NULL;
+    quicly_error_t ret;
+
+    if (conn == NULL || frame == NULL || (!quicly_is_client(conn) && frame->action != QUICLY_FLEXICAST_STATE_LEAVE))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    int replacing = frame->action == QUICLY_FLEXICAST_STATE_LISTEN
+                        ? has_flexicast_state_action(conn, &frame->flow_id, QUICLY_FLEXICAST_STATE_LISTEN)
+                        : has_flexicast_control(conn, &frame->flow_id, QUICLY_FRAME_TYPE_FC_STATE);
+    if ((ret = alloc_flexicast_control(conn, QUICLY_FRAME_TYPE_FC_STATE, quicly_fc_state_frame_capacity(frame), replacing,
+                                       &control)) != 0)
+        return ret;
+    if (!quicly_is_client(conn) && (ret = ensure_flexicast_flow_seq(conn, &frame->flow_id, &seq_entry)) != 0) {
+        free_flexicast_control(control);
+        return ret;
+    }
+    control->flow_id = frame->flow_id;
+    control->state_action = (uint8_t)frame->action;
+    uint8_t *end = quicly_encode_fc_state_frame(control->encoded, frame);
+    control->encoded_size = (size_t)(end - control->encoded);
+    /* LISTEN coalesces only with earlier LISTENs so a queued JOIN is preserved */
+    if (frame->action == QUICLY_FLEXICAST_STATE_LISTEN)
+        cancel_flexicast_state_action(conn, &frame->flow_id, QUICLY_FLEXICAST_STATE_LISTEN);
+    else
+        quicly_flexicast_cancel_state(conn, &frame->flow_id);
+    if (seq_entry != NULL)
+        record_flexicast_sent_seq(seq_entry, QUICLY_FRAME_TYPE_FC_STATE, frame->sequence);
+    return enqueue_flexicast_control(conn, control);
+}
+
+quicly_error_t quicly_flexicast_send_key(quicly_conn_t *conn, const quicly_flexicast_key_frame_t *frame)
+{
+    quicly_flexicast_control_t *control;
+    quicly_flexicast_flow_seq_t *seq_entry;
+    quicly_error_t ret;
+
+    if (conn == NULL || frame == NULL || quicly_is_client(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = alloc_flexicast_control(conn, QUICLY_FRAME_TYPE_FC_KEY, quicly_fc_key_frame_capacity(frame), 0, &control)) != 0)
+        return ret;
+    if ((ret = ensure_flexicast_flow_seq(conn, &frame->flow_id, &seq_entry)) != 0) {
+        free_flexicast_control(control);
+        return ret;
+    }
+    control->flow_id = frame->flow_id;
+    control->key_sequence = frame->sequence;
+    uint8_t *end = quicly_encode_fc_key_frame(control->encoded, frame);
+    control->encoded_size = (size_t)(end - control->encoded);
+    record_flexicast_sent_seq(seq_entry, QUICLY_FRAME_TYPE_FC_KEY, frame->sequence);
+    return enqueue_flexicast_control(conn, control);
+}
+
+quicly_error_t quicly_flexicast_send_path_ack(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                              const quicly_ranges_t *ranges, const uint64_t ecn_counts[3], uint64_t ack_delay_msec,
+                                              int64_t now)
+{
+    static const uint64_t zero_ecn[3] = {0};
+    const uint64_t *ecn = ecn_counts != NULL ? ecn_counts : zero_ecn;
+    uint8_t buf[QUICLY_MAX_FLEXICAST_CONTROL_PAYLOAD];
+    quicly_ranges_t slice;
+    quicly_flexicast_ack_binding_t *binding;
+
+    if (conn == NULL || !quicly_is_client(conn) || !quicly_flexicast_is_negotiated(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if (!quicly_flexicast_flow_id_is_valid(flow_id) || ranges == NULL || ranges->num_ranges == 0 || ranges->ranges == NULL ||
+        ecn[0] > PTLS_QUICINT_MAX || ecn[1] > PTLS_QUICINT_MAX || ecn[2] > PTLS_QUICINT_MAX)
+        return PTLS_ERROR_LIBRARY;
+    if ((binding = find_flexicast_ack_binding_by_flow_id(conn, flow_id)) == NULL)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+
+    slice = *ranges;
+    if (slice.num_ranges > QUICLY_MAX_ACK_BLOCKS) {
+        slice.ranges += slice.num_ranges - QUICLY_MAX_ACK_BLOCKS;
+        slice.num_ranges = QUICLY_MAX_ACK_BLOCKS;
+    }
+    for (size_t i = 0; i != slice.num_ranges; ++i) {
+        if (slice.ranges[i].start >= slice.ranges[i].end || slice.ranges[i].end - 1 > PTLS_QUICINT_MAX ||
+            (i != 0 && slice.ranges[i - 1].end >= slice.ranges[i].start))
+            return PTLS_ERROR_LIBRARY;
+    }
+
+    const uint64_t units_per_msec = 1000 >> QUICLY_LOCAL_ACK_DELAY_EXPONENT;
+    uint64_t scaled_delay = ack_delay_msec > PTLS_QUICINT_MAX / units_per_msec ? PTLS_QUICINT_MAX : ack_delay_msec * units_per_msec;
+    uint64_t ack_path_id = binding->ack_path_id;
+    uint64_t ecn_copy[3] = {ecn[0], ecn[1], ecn[2]};
+    /* reserve an 8-byte varint slot for ack_delay so refreshes overwrite in place */
+    uint8_t *end = quicly_encode_path_ack_frame(buf, buf + sizeof(buf) - 1, ack_path_id, &slice, ecn_copy, PTLS_QUICINT_MAX);
+    if (end == NULL)
+        return PTLS_ERROR_LIBRARY;
+    *end++ = QUICLY_FRAME_TYPE_PING;
+    size_t encoded_size = (size_t)(end - buf);
+    uint64_t largest_ack = slice.ranges[slice.num_ranges - 1].end - 1;
+    size_t ack_offset = 1 + quicly_encodev_capacity(ack_path_id) + quicly_encodev_capacity(largest_ack);
+    assert(ack_offset + 8 <= encoded_size);
+    quicly_encode64(buf + ack_offset, scaled_delay | UINT64_C(0xc000000000000000));
+
+    if (now <= 0) {
+        double d = conn->stash.now;
+        if (conn->stash.now == 0 && conn->super.ctx->now != NULL)
+            conn->super.ctx->now->cb(conn->super.ctx->now, &d);
+        now = (int64_t)d;
+    }
+
+    /* coalesce at most one pending PATH_ACK per bound flow so unicast stalls cannot starve FC_* frames */
+    for (quicly_flexicast_control_t **ref = &conn->egress.flexicast_control->head; *ref != NULL; ref = &(*ref)->next) {
+        quicly_flexicast_control_t *existing = *ref;
+        if (existing->type != QUICLY_FRAME_TYPE_PATH_ACK || existing->ack.ack_path_id != ack_path_id)
+            continue;
+        if (conn->egress.flexicast_control->next_id == UINT64_MAX)
+            return QUICLY_ERROR_STATE_EXHAUSTION;
+        if (existing->encoded_size < encoded_size) {
+            quicly_flexicast_control_t *replacement = malloc(offsetof(quicly_flexicast_control_t, encoded) + encoded_size);
+            if (replacement == NULL)
+                return PTLS_ERROR_NO_MEMORY;
+            replacement->next = existing->next;
+            replacement->type = QUICLY_FRAME_TYPE_PATH_ACK;
+            *ref = replacement;
+            if (replacement->next == NULL)
+                conn->egress.flexicast_control->tail_ref = &replacement->next;
+            free(existing);
+            existing = replacement;
+        }
+        memcpy(existing->encoded, buf, encoded_size);
+        existing->flow_id = *flow_id;
+        existing->encoded_size = encoded_size;
+        existing->id = conn->egress.flexicast_control->next_id++;
+        existing->generation = 0;
+        existing->sender = QUICLY_SENDER_STATE_SEND;
+        existing->ack.ack_path_id = ack_path_id;
+        existing->ack.queued_at = now;
+        existing->ack.delay = scaled_delay;
+        existing->ack.offset = ack_offset;
+        arm_flexicast_control_send(conn);
+        return 0;
+    }
+
+    quicly_flexicast_control_t *control;
+    quicly_error_t ret = alloc_flexicast_control(conn, QUICLY_FRAME_TYPE_PATH_ACK, encoded_size, 0, &control);
+    if (ret != 0)
+        return ret;
+    memcpy(control->encoded, buf, encoded_size);
+    control->flow_id = *flow_id;
+    control->ack.ack_path_id = ack_path_id;
+    control->ack.queued_at = now;
+    control->ack.delay = scaled_delay;
+    control->ack.offset = ack_offset;
+    return enqueue_flexicast_control(conn, control);
+}
+#else
+static inline int is_flexicast_ack_path(const quicly_conn_t *conn, uint64_t path_id)
+{
+    (void)conn;
+    (void)path_id;
+    return 0;
+}
+
+static inline uint64_t count_flexicast_secondary_paths(const quicly_conn_t *conn, uint64_t max_path_id)
+{
+    (void)conn;
+    (void)max_path_id;
+    return 0;
+}
+#endif
 
 static inline int multipath_is_ready(quicly_conn_t *conn)
 {
@@ -2733,6 +3516,26 @@ static quicly_error_t alloc_path_space(quicly_conn_t *conn, size_t path_index, u
     return 0;
 }
 
+/* Flexicast clients use only IDs for which the server has signaled unicast intent.
+ * Jump between those few slots rather than scanning an arbitrarily large credit range. */
+static uint64_t next_unicast_provisioning_id(quicly_conn_t *conn, uint64_t first)
+{
+#if QUICLY_HAVE_FLEXICAST
+    if (quicly_is_client(conn) && quicly_flexicast_is_negotiated(conn)) {
+        uint64_t next = UINT64_MAX;
+        for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            quicly_path_space_t *ps = conn->path_spaces[i];
+            if (ps != NULL && ps->path_id >= first && ps->path_id < next)
+                next = ps->path_id;
+        }
+        return next;
+    }
+#else
+    (void)conn;
+#endif
+    return first;
+}
+
 static quicly_error_t provision_multipath_cids(quicly_conn_t *conn)
 {
     if (!quicly_is_multipath(conn) || conn->application == NULL || !conn->application->one_rtt_writable ||
@@ -2746,12 +3549,22 @@ static quicly_error_t provision_multipath_cids(quicly_conn_t *conn)
 
     size_t size = local_cid_size(conn), range_idx = 0;
     for (uint64_t pid = 1; pid <= max_id; ++pid) {
-        pid = skip_abandoned_path_ids(conn, pid, &range_idx);
+        pid = next_unicast_provisioning_id(conn, skip_abandoned_path_ids(conn, pid, &range_idx));
         if (pid > max_id)
             break;
         uint32_t path_id = (uint32_t)pid;
+        if (path_id_is_abandoned(conn, path_id))
+            continue;
+        if (is_flexicast_ack_path(conn, path_id))
+            continue;
         quicly_path_space_t *ps = find_path_space_by_id(conn, path_id);
         if (ps == NULL) {
+#if QUICLY_HAVE_FLEXICAST
+            /* The server assigns the shared namespace: credit alone does not identify unicast intent.
+             * Wait for its PATH_NEW_CONNECTION_ID before claiming a slot on a Flexicast client. */
+            if (quicly_is_client(conn) && quicly_flexicast_is_negotiated(conn))
+                continue;
+#endif
             size_t slot = find_free_path_space_slot(conn);
             if (slot == SIZE_MAX)
                 break;
@@ -2772,23 +3585,39 @@ static void replenish_local_max_path_id(quicly_conn_t *conn)
 {
     if (conn->super.local.max_path_id == 0 || conn->super.local.max_path_id >= QUICLY_MAX_MP_PATH_ID)
         return;
-    uint64_t abandoned_sec = 0;
-    for (size_t i = 0; i < conn->abandoned_paths.num_ranges; ++i) {
-        uint64_t s = conn->abandoned_paths.ranges[i].start < 1 ? 1 : conn->abandoned_paths.ranges[i].start;
-        uint64_t e = conn->abandoned_paths.ranges[i].end > (uint64_t)conn->super.local.max_path_id + 1
-                         ? (uint64_t)conn->super.local.max_path_id + 1
-                         : conn->abandoned_paths.ranges[i].end;
-        if (s < e)
-            abandoned_sec += e - s;
-    }
-    uint64_t committed = conn->super.local.max_path_id - abandoned_sec;
-    for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
-        quicly_path_space_t *ps = conn->path_spaces[i];
-        if (ps != NULL && (ps->path_id > conn->super.local.max_path_id || path_id_is_abandoned(conn, ps->path_id)))
-            ++committed;
+    uint64_t committed = 0;
+#if QUICLY_HAVE_FLEXICAST
+    if (quicly_is_client(conn) && quicly_flexicast_is_negotiated(conn)) {
+        /* flexicast clients allocate secondary path spaces only on server unicast intent */
+        for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            if (conn->path_spaces[i] != NULL)
+                ++committed;
+        }
+    } else
+#endif
+    {
+        uint64_t abandoned_sec = 0;
+        for (size_t i = 0; i < conn->abandoned_paths.num_ranges; ++i) {
+            uint64_t s = conn->abandoned_paths.ranges[i].start < 1 ? 1 : conn->abandoned_paths.ranges[i].start;
+            uint64_t e = conn->abandoned_paths.ranges[i].end > (uint64_t)conn->super.local.max_path_id + 1
+                             ? (uint64_t)conn->super.local.max_path_id + 1
+                             : conn->abandoned_paths.ranges[i].end;
+            if (s < e)
+                abandoned_sec += e - s;
+        }
+        uint64_t flexicast_sec = count_flexicast_secondary_paths(conn, conn->super.local.max_path_id);
+        committed = conn->super.local.max_path_id - abandoned_sec - flexicast_sec;
+        for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            quicly_path_space_t *ps = conn->path_spaces[i];
+            if (ps != NULL && (ps->path_id > conn->super.local.max_path_id || path_id_is_abandoned(conn, ps->path_id)))
+                ++committed;
+        }
     }
     if (committed < QUICLY_MAX_PATH_SPACES - 1) {
-        conn->super.local.max_path_id++;
+        do {
+            conn->super.local.max_path_id++;
+        } while (conn->super.local.max_path_id < QUICLY_MAX_MP_PATH_ID &&
+                 is_flexicast_ack_path(conn, conn->super.local.max_path_id));
         conn->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
         if (multipath_is_ready(conn))
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
@@ -2805,7 +3634,8 @@ static quicly_error_t alloc_peer_path_space(quicly_conn_t *conn, uint32_t path_i
 {
     *ps = NULL;
     size_t slot = find_free_path_space_slot(conn);
-    assert(slot != SIZE_MAX);
+    if (slot == SIZE_MAX)
+        return QUICLY_TRANSPORT_ERROR_PATH_RESOURCE_LIMIT_REACHED;
     quicly_error_t ret = alloc_path_space(conn, slot, path_id);
     if (ret == 0) {
         *ps = conn->path_spaces[slot];
@@ -3243,7 +4073,8 @@ static quicly_error_t open_path(quicly_conn_t *conn, size_t *path_index, uint64_
     uint64_t chosen_id = path_id;
     quicly_error_t ret;
 
-    if (chosen_id != UINT64_MAX && (chosen_id > QUICLY_MAX_MP_PATH_ID || chosen_id > conn->super.local.max_path_id))
+    if (chosen_id != UINT64_MAX &&
+        (chosen_id > QUICLY_MAX_MP_PATH_ID || chosen_id > conn->super.local.max_path_id || is_flexicast_ack_path(conn, chosen_id)))
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
     *path_index = SIZE_MAX;
@@ -3252,7 +4083,7 @@ static quicly_error_t open_path(quicly_conn_t *conn, size_t *path_index, uint64_
         for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
             quicly_path_space_t *ps = conn->path_spaces[i];
             if (ps == NULL || ps->addrs[0] != NULL || ps->path_id > conn->super.remote.max_path_id ||
-                path_id_is_abandoned(conn, ps->path_id) ||
+                path_id_is_abandoned(conn, ps->path_id) || is_flexicast_ack_path(conn, ps->path_id) ||
                 (conn->super.ctx->cid_encryptor != NULL && !path_space_has_local_cid(ps)))
                 continue;
             for (size_t k = 0; k < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); ++k) {
@@ -3381,6 +4212,9 @@ void quicly_free(quicly_conn_t *conn)
 
     destroy_all_streams(conn, 0, 1);
     update_open_count(conn->super.ctx, -1);
+#if QUICLY_HAVE_FLEXICAST
+    free_flexicast_control_state(conn->egress.flexicast_control);
+#endif
 
     for (size_t i = 0; i != PTLS_ELEMENTSOF(conn->delayed_packets.as_array); ++i) {
         while (conn->delayed_packets.as_array[i].head != NULL) {
@@ -3657,6 +4491,13 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
     if (is_handshake && local_multipath_enabled(params)) {
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_PATH_ID,
                 { ptls_buffer_push_quicint(buf, params->initial_max_path_id); });
+#if QUICLY_HAVE_FLEXICAST
+        if (params->flexicast_support.ipv4 || params->flexicast_support.ipv6) {
+            /* draft -03 encodes IPv4 and IPv6 support as two one-byte booleans */
+            PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_FLEXICAST_SUPPORT,
+                    { ptls_buffer_push(buf, params->flexicast_support.ipv4, params->flexicast_support.ipv6); });
+        }
+#endif
     }
     /* if requested, add a greasing TP of 1 MTU size so that CH spans across multiple packets */
     if (expand_by != 0) {
@@ -3720,6 +4561,9 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
     })
 
     uint64_t found_bits = 0;
+#if QUICLY_HAVE_FLEXICAST
+    ptls_iovec_t flexicast_support = ptls_iovec_init(NULL, 0);
+#endif
     quicly_error_t ret;
 
     /* set parameters to their default values */
@@ -3891,6 +4735,13 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
                     goto Exit;
                 }
             });
+#if QUICLY_HAVE_FLEXICAST
+            DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_FLEXICAST_SUPPORT, {
+                /* parameter order is arbitrary; validate after finding multipath support */
+                flexicast_support = ptls_iovec_init(src, end - src);
+                src = end;
+            });
+#endif
             /* skip unknown extension */
             if (tp_index >= 0)
                 src = end;
@@ -3904,6 +4755,20 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
             goto Exit;
         }
     }
+#if QUICLY_HAVE_FLEXICAST
+    if (flexicast_support.base != NULL && params->enable_multipath) {
+        if (flexicast_support.len != 2 || flexicast_support.base[0] > 1 || flexicast_support.base[1] > 1) {
+            ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+            goto Exit;
+        }
+        params->flexicast_support.ipv4 = flexicast_support.base[0];
+        params->flexicast_support.ipv6 = flexicast_support.base[1];
+        if (!params->flexicast_support.ipv4 && !params->flexicast_support.ipv6) {
+            ret = QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+            goto Exit;
+        }
+    }
+#endif
 
     /* check the absence of CIDs */
     if ((original_dcid != NULL && original_dcid->len == UINT8_MAX) || (initial_scid != NULL && initial_scid->len == UINT8_MAX) ||
@@ -4025,6 +4890,10 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     }
     conn->local_multipath_enabled = local_multipath_enabled(&ctx->transport_params) && !version_is_draft(protocol_version) &&
                                     conn->super.local.long_header_src_cid.len != 0;
+#if QUICLY_HAVE_FLEXICAST
+    conn->local_flexicast_ipv4 = conn->local_multipath_enabled ? (ctx->transport_params.flexicast_support.ipv4 != 0) : 0;
+    conn->local_flexicast_ipv6 = conn->local_multipath_enabled ? (ctx->transport_params.flexicast_support.ipv6 != 0) : 0;
+#endif
     conn->super.local.max_path_id = conn->local_multipath_enabled ? ctx->transport_params.initial_max_path_id : 0;
     conn->super.remote.max_path_id = default_transport_params.initial_max_path_id;
     conn->super.version = protocol_version;
@@ -4175,12 +5044,20 @@ static void prepare_local_transport_params(quicly_conn_t *conn, uint32_t version
     if (version_is_draft(version) || ps->local_cid_set.cids[0].cid.len == 0 || ps->remote_cid_set.cids[0].cid.len == 0) {
         local_params->enable_multipath = 0;
         local_params->initial_max_path_id = 0;
+#if QUICLY_HAVE_FLEXICAST
+        local_params->flexicast_support.ipv4 = 0;
+        local_params->flexicast_support.ipv6 = 0;
+#endif
     }
 }
 
 static void apply_local_multipath_params(quicly_conn_t *conn, const quicly_transport_parameters_t *local_params)
 {
     conn->local_multipath_enabled = local_multipath_enabled(local_params);
+#if QUICLY_HAVE_FLEXICAST
+    conn->local_flexicast_ipv4 = conn->local_multipath_enabled ? (local_params->flexicast_support.ipv4 != 0) : 0;
+    conn->local_flexicast_ipv6 = conn->local_multipath_enabled ? (local_params->flexicast_support.ipv6 != 0) : 0;
+#endif
     conn->super.local.max_path_id = conn->local_multipath_enabled ? local_params->initial_max_path_id : 0;
 }
 
@@ -4847,6 +5724,46 @@ static quicly_error_t on_ack_data_blocked(quicly_sentmap_t *map, const quicly_se
 
     return 0;
 }
+
+#if QUICLY_HAVE_FLEXICAST
+static quicly_flexicast_ack_binding_t *get_flexicast_key_binding(quicly_conn_t *conn, const quicly_flexicast_control_t *control)
+{
+    quicly_flexicast_ack_binding_t *binding = find_flexicast_ack_binding_by_flow_id(conn, &control->flow_id);
+    /* reliable key frame can outlive its binding and be acked or retransmitted after a rebind */
+    return binding != NULL && binding->first_control_id <= control->id ? binding : NULL;
+}
+
+static quicly_error_t on_ack_flexicast_control(quicly_sentmap_t *map, const quicly_sent_packet_t *packet, int acked,
+                                               quicly_sent_t *sent)
+{
+    quicly_conn_t *conn = get_conn_from_sentmap(map);
+    quicly_flexicast_control_t **ref = &conn->egress.flexicast_control->head;
+
+    while (*ref != NULL && (*ref)->id != sent->data.flexicast_control.id)
+        ref = &(*ref)->next;
+    if (*ref == NULL)
+        return 0;
+    quicly_flexicast_control_t *control = *ref;
+    if (acked) {
+        if (control->type == QUICLY_FRAME_TYPE_FC_KEY) {
+            quicly_flexicast_ack_binding_t *binding = get_flexicast_key_binding(conn, control);
+            if (binding != NULL &&
+                (binding->largest_acked_key_sequence == UINT64_MAX || binding->largest_acked_key_sequence < control->key_sequence))
+                binding->largest_acked_key_sequence = control->key_sequence;
+        }
+        *ref = control->next;
+        if (control->next == NULL)
+            conn->egress.flexicast_control->tail_ref = ref;
+        --conn->egress.flexicast_control->count;
+        free_flexicast_control(control);
+    } else if (packet->frames_in_flight && control->generation == sent->data.flexicast_control.generation &&
+               control->sender == QUICLY_SENDER_STATE_UNACKED) {
+        control->sender = QUICLY_SENDER_STATE_SEND;
+        arm_flexicast_control_send(conn);
+    }
+    return 0;
+}
+#endif
 
 static quicly_error_t on_ack_mp_control(quicly_sentmap_t *map, const quicly_sent_packet_t *packet, int acked, quicly_sent_t *sent)
 {
@@ -5544,15 +6461,23 @@ static void schedule_path_open_blocked(quicly_conn_t *conn)
 
     size_t range_idx = 0;
     for (uint64_t pid = 1; pid <= max_path_id; ++pid) {
-        pid = skip_abandoned_path_ids(conn, pid, &range_idx);
+        pid = next_unicast_provisioning_id(conn, skip_abandoned_path_ids(conn, pid, &range_idx));
         if (pid > max_path_id)
             break;
         uint32_t path_id = (uint32_t)pid;
+        if (path_id_is_abandoned(conn, path_id))
+            continue;
+        if (is_flexicast_ack_path(conn, path_id))
+            continue;
         quicly_path_space_t *ps = find_path_space_by_id(conn, path_id);
         if (ps != NULL && ps->addrs[0] != NULL)
             continue;
 
         if (ps == NULL) {
+#if QUICLY_HAVE_FLEXICAST
+            if (quicly_is_client(conn) && quicly_flexicast_is_negotiated(conn))
+                continue;
+#endif
             size_t slot = find_free_path_space_slot(conn);
             if (slot != SIZE_MAX && alloc_path_space(conn, slot, path_id) == 0)
                 ps = conn->path_spaces[slot];
@@ -5569,6 +6494,20 @@ static void schedule_path_open_blocked(quicly_conn_t *conn)
         conn->egress.paths_blocked.max_path_id = conn->super.remote.max_path_id;
         conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     }
+#if QUICLY_HAVE_FLEXICAST
+    /* server may have reserved flexicast IDs the client never bound; jump to remote limit in O(1) */
+    if (quicly_is_client(conn) && quicly_flexicast_is_negotiated(conn) && conn->super.local.max_path_id != 0 &&
+        conn->super.local.max_path_id < conn->super.remote.max_path_id && find_free_path_space_slot(conn) != SIZE_MAX) {
+        uint64_t target =
+            conn->super.remote.max_path_id > QUICLY_MAX_MP_PATH_ID ? QUICLY_MAX_MP_PATH_ID : conn->super.remote.max_path_id;
+        if (target > conn->super.local.max_path_id) {
+            conn->super.local.max_path_id = target;
+            conn->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
+            if (multipath_is_ready(conn))
+                conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+        }
+    }
+#endif
 }
 
 /**
@@ -6725,6 +7664,76 @@ static quicly_error_t send_streams_blocked(quicly_conn_t *conn, int uni, quicly_
     return 0;
 }
 
+#if QUICLY_HAVE_FLEXICAST
+static void refresh_flexicast_ack_delay(quicly_flexicast_control_t *control, int64_t now)
+{
+    uint64_t delay = control->ack.delay;
+    if (now > control->ack.queued_at) {
+        uint64_t elapsed = (uint64_t)now - (uint64_t)control->ack.queued_at;
+        /* convert milliseconds to scaled microseconds without overflowing */
+        uint64_t whole = elapsed >> QUICLY_LOCAL_ACK_DELAY_EXPONENT;
+        uint64_t fraction =
+            ((elapsed & ((UINT64_C(1) << QUICLY_LOCAL_ACK_DELAY_EXPONENT) - 1)) * 1000) >> QUICLY_LOCAL_ACK_DELAY_EXPONENT;
+        if (whole > (PTLS_QUICINT_MAX - delay) / 1000) {
+            delay = PTLS_QUICINT_MAX;
+        } else {
+            delay += whole * 1000;
+            delay += fraction < PTLS_QUICINT_MAX - delay ? fraction : PTLS_QUICINT_MAX - delay;
+        }
+    }
+    assert(control->ack.offset + 8 <= control->encoded_size);
+    quicly_encode64(control->encoded + control->ack.offset, delay | UINT64_C(0xc000000000000000));
+}
+
+static quicly_error_t send_flexicast_control_frames(quicly_conn_t *conn, quicly_send_context_t *s)
+{
+    for (quicly_flexicast_control_t *control = flexicast_control_head(conn); control != NULL; control = control->next) {
+        if (control->sender != QUICLY_SENDER_STATE_SEND)
+            continue;
+        if (control->type == QUICLY_FRAME_TYPE_PATH_ACK)
+            refresh_flexicast_ack_delay(control, conn->stash.now);
+        quicly_sent_t *sent;
+        quicly_error_t ret;
+        size_t overhead = 1 + s->dcid->len + QUICLY_SEND_PN_SIZE + s->current.cipher->aead->algo->tag_size;
+        size_t capacity = get_send_path(conn, s)->path_space->recovery->max_udp_payload_size;
+        if (capacity < overhead || control->encoded_size > capacity - overhead)
+            return QUICLY_TRANSPORT_ERROR_INTERNAL;
+        if ((ret = allocate_ack_eliciting_frame(conn, s, control->encoded_size, &sent, on_ack_flexicast_control)) != 0)
+            return ret;
+        memcpy(s->dst, control->encoded, control->encoded_size);
+        s->dst += control->encoded_size;
+        sent->data.flexicast_control.id = control->id;
+        sent->data.flexicast_control.generation = ++control->generation;
+        control->sender = QUICLY_SENDER_STATE_UNACKED;
+        switch (control->type) {
+        case QUICLY_FRAME_TYPE_FC_ANNOUNCE:
+            ++conn->super.stats.num_frames_sent.fc_announce;
+            break;
+        case QUICLY_FRAME_TYPE_FC_STATE:
+            ++conn->super.stats.num_frames_sent.fc_state;
+            break;
+        case QUICLY_FRAME_TYPE_FC_KEY: {
+            quicly_flexicast_ack_binding_t *binding = get_flexicast_key_binding(conn, control);
+            if (binding != NULL &&
+                (binding->largest_sent_key_sequence == UINT64_MAX || binding->largest_sent_key_sequence < control->key_sequence)) {
+                binding->largest_sent_key_sequence = control->key_sequence;
+                binding->key_sent_at = conn->stash.now;
+            }
+            ++conn->super.stats.num_frames_sent.fc_key;
+        } break;
+        case QUICLY_FRAME_TYPE_PATH_ACK:
+            ++conn->super.stats.num_frames_sent.path_ack;
+            ++conn->super.stats.num_frames_sent.ping;
+            break;
+        default:
+            assert(!"invalid flexicast control frame type");
+            break;
+        }
+    }
+    return 0;
+}
+#endif
+
 static quicly_error_t send_mp_control_1v(quicly_conn_t *conn, quicly_send_context_t *s, uint64_t type, uint64_t val,
                                          quicly_sender_state_t *sender, uint64_t *stat)
 {
@@ -7361,6 +8370,20 @@ static quicly_error_t send_path_challenge(quicly_conn_t *conn, quicly_send_conte
     return 0;
 }
 
+static void rearm_deferred_control_frames(quicly_conn_t *conn)
+{
+    if (conn->application == NULL || !conn->application->one_rtt_writable)
+        return;
+#if QUICLY_HAVE_FLEXICAST
+    for (quicly_flexicast_control_t *fc = flexicast_control_head(conn); fc != NULL; fc = fc->next) {
+        if (fc->sender == QUICLY_SENDER_STATE_SEND) {
+            conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+            return;
+        }
+    }
+#endif
+}
+
 static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, int is_enc, size_t epoch, const void *secret)
 {
     quicly_conn_t *conn = *ptls_get_data_ptr(tls);
@@ -7449,6 +8472,7 @@ static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, i
     if (epoch == QUICLY_EPOCH_1RTT && is_enc) {
         /* update states now that we have 1-RTT write key */
         conn->application->one_rtt_writable = 1;
+        rearm_deferred_control_frames(conn);
         conn->path_spaces[0]->recovery->key_update_pn = conn->path_spaces[0]->recovery->packet_number;
         open_blocked_streams(conn, 1);
         open_blocked_streams(conn, 0);
@@ -7509,10 +8533,18 @@ static quicly_error_t send_other_control_frames_once(quicly_conn_t *conn, quicly
     int mp_ready = one_rtt && multipath_is_ready(conn);
     size_t max_ps = mp_ready ? PTLS_ELEMENTSOF(conn->path_spaces) : 1;
 
+    /* Advertise reserved ACK-path credit before an announcement can invoke an inline join. */
+    if (mp_ready && (ret = send_mp_control_1v(conn, s, QUICLY_FRAME_TYPE_MAX_PATH_ID, conn->super.local.max_path_id,
+                                              &conn->egress.max_path_id, &conn->super.stats.num_frames_sent.max_path_id)) != 0)
+        return ret;
+
+#if QUICLY_HAVE_FLEXICAST
+    if (one_rtt && (ret = send_flexicast_control_frames(conn, s)) != 0)
+        return ret;
+#endif
+
     if (mp_ready) {
-        if ((ret = send_mp_control_1v(conn, s, QUICLY_FRAME_TYPE_MAX_PATH_ID, conn->super.local.max_path_id,
-                                      &conn->egress.max_path_id, &conn->super.stats.num_frames_sent.max_path_id)) != 0 ||
-            (ret = send_mp_control_1v(conn, s, QUICLY_FRAME_TYPE_PATHS_BLOCKED, conn->egress.paths_blocked.max_path_id,
+        if ((ret = send_mp_control_1v(conn, s, QUICLY_FRAME_TYPE_PATHS_BLOCKED, conn->egress.paths_blocked.max_path_id,
                                       &conn->egress.paths_blocked.sender, &conn->super.stats.num_frames_sent.paths_blocked)) != 0)
             return ret;
 
@@ -8993,6 +10025,17 @@ quicly_error_t quicly_close(quicly_conn_t *conn, quicly_error_t err, const char 
     return ret;
 }
 
+#if QUICLY_HAVE_FLEXICAST
+quicly_error_t quicly_flexicast_handle_receive_error(quicly_conn_t *conn, int result)
+{
+    if (conn == NULL)
+        return QUICLY_TRANSPORT_ERROR_INTERNAL;
+    /* without source authentication, multicast-flow errors stay isolated from the unicast connection */
+    (void)result;
+    return 0;
+}
+#endif
+
 quicly_error_t quicly_get_or_open_stream(quicly_conn_t *conn, uint64_t stream_id, quicly_stream_t **stream)
 {
     quicly_error_t ret = 0;
@@ -9984,12 +11027,36 @@ static quicly_error_t handle_path_ack_frame(quicly_conn_t *conn, struct st_quicl
                                             state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_ECN)) != 0)
         return ret;
 
+#if QUICLY_HAVE_FLEXICAST
+    quicly_flexicast_ack_binding_t *binding = find_flexicast_ack_binding_by_path_id(conn, path_id);
+    if (binding != NULL) {
+        if (quicly_is_client(conn) || !quicly_flexicast_is_negotiated(conn) || state->epoch != QUICLY_EPOCH_1RTT ||
+            conn->super.ctx->receive_flexicast_ack == NULL)
+            return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+        /* convert microsecond PATH_ACK delay to milliseconds without shifting overflow */
+        unsigned exponent = conn->super.remote.transport_params.ack_delay_exponent;
+        frame.ack_delay =
+            frame.ack_delay > ((uint64_t)UINT32_MAX * 1000 >> exponent) ? UINT32_MAX : (frame.ack_delay << exponent) / 1000;
+        ret = conn->super.ctx->receive_flexicast_ack->cb(conn->super.ctx->receive_flexicast_ack, conn, path_id, &binding->flow_id,
+                                                         &frame);
+        if (ret == 0 && conn->super.state >= QUICLY_STATE_CLOSING)
+            return QUICLY_ERROR_IS_CLOSING;
+        return ret;
+    }
+    if (is_retired_flexicast_ack_path(conn, path_id)) {
+        /* ignore delayed feedback arriving after leave/unbind */
+        if (quicly_is_client(conn) || !quicly_flexicast_is_negotiated(conn) || state->epoch != QUICLY_EPOCH_1RTT)
+            return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+        return 0;
+    }
+#endif
+
     return process_ack_frame_core(conn, state, path_id, &frame);
 }
 
 static inline int is_valid_peer_path_id(const quicly_conn_t *conn, uint64_t path_id)
 {
-    return path_id <= UINT32_MAX && path_id <= conn->super.local.max_path_id;
+    return path_id <= UINT32_MAX && path_id <= conn->super.local.max_path_id && !is_flexicast_ack_path(conn, path_id);
 }
 
 static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
@@ -10407,6 +11474,58 @@ static quicly_error_t handle_immediate_ack_frame(quicly_conn_t *conn, struct st_
     return 0;
 }
 
+#if QUICLY_HAVE_FLEXICAST
+static quicly_error_t deliver_flexicast_frame(quicly_conn_t *conn, const quicly_flexicast_frame_t *frame)
+{
+    if (conn->super.ctx->receive_flexicast_frame == NULL)
+        return 0;
+    quicly_error_t ret = conn->super.ctx->receive_flexicast_frame->cb(conn->super.ctx->receive_flexicast_frame, conn, frame);
+    if (ret == 0 && conn->super.state >= QUICLY_STATE_CLOSING)
+        return QUICLY_ERROR_IS_CLOSING;
+    return ret;
+}
+
+static quicly_error_t handle_fc_announce_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
+{
+    quicly_flexicast_frame_t frame = {.type = QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+    quicly_error_t ret;
+
+    if (!quicly_is_client(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = quicly_decode_fc_announce_frame(&state->src, state->end, &frame.data.announce)) != 0)
+        return ret;
+    return deliver_flexicast_frame(conn, &frame);
+}
+
+static quicly_error_t handle_fc_state_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
+{
+    quicly_flexicast_frame_t frame = {.type = QUICLY_FRAME_TYPE_FC_STATE};
+    quicly_error_t ret;
+
+    if ((ret = quicly_decode_fc_state_frame(&state->src, state->end, &frame.data.state)) != 0)
+        return ret;
+    if (quicly_is_client(conn) && frame.data.state.action != QUICLY_FLEXICAST_STATE_LEAVE)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    return deliver_flexicast_frame(conn, &frame);
+}
+
+static quicly_error_t handle_fc_key_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
+{
+    quicly_flexicast_frame_t frame = {.type = QUICLY_FRAME_TYPE_FC_KEY};
+    quicly_error_t ret;
+
+    if (!quicly_is_client(conn))
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
+    if ((ret = quicly_decode_fc_key_frame(&state->src, state->end, &frame.data.key)) != 0)
+        return ret;
+    /* Prefer sending the ACK with LISTEN so the source can confirm key delivery in the same round trip. */
+    struct st_quicly_pn_space_t *space = get_path(conn, state->path_index)->path_space->recovery->pn_space;
+    if (space != NULL)
+        space->send_ack_at = conn->stash.now;
+    return deliver_flexicast_frame(conn, &frame);
+}
+#endif
+
 static quicly_error_t handle_payload(quicly_conn_t *conn, size_t epoch, size_t path_index, const quicly_decoded_packet_t *packet,
                                      const uint8_t *_src, size_t _len, uint64_t *offending_frame_type, int *is_ack_only,
                                      int *is_probe_only)
@@ -10504,6 +11623,11 @@ static quicly_error_t handle_payload(quicly_conn_t *conn, size_t epoch, size_t p
         FRAME( MAX_PATH_ID      , max_path_id   ,  0 ,  0,   0,   1 ,             1 ,       0 ),
         FRAME( PATHS_BLOCKED    , paths_blocked ,  0 ,  0,   0,   1 ,             1 ,       0 ),
         FRAME( PATH_CIDS_BLOCKED , path_cids_blocked ,  0 ,  0,   0,   1 ,         1 ,       0 ),
+#if QUICLY_HAVE_FLEXICAST
+        FRAME( FC_ANNOUNCE      , fc_announce   ,  0 ,  0,   0,   1 ,             1 ,       0 ),
+        FRAME( FC_STATE         , fc_state      ,  0 ,  0,   0,   1 ,             1 ,       0 ),
+        FRAME( FC_KEY           , fc_key        ,  0 ,  0,   0,   1 ,             1 ,       0 ),
+#endif
         /*   +------------------+---------------+-------------------+---------------+---------+ */
 #undef FRAME
         {UINT64_MAX},
@@ -10547,6 +11671,15 @@ static quicly_error_t handle_payload(quicly_conn_t *conn, size_t epoch, size_t p
                 break;
             }
         }
+#if QUICLY_HAVE_FLEXICAST
+        if (state.frame_type >= QUICLY_FRAME_TYPE_FC_ANNOUNCE && state.frame_type <= QUICLY_FRAME_TYPE_FC_KEY) {
+            /* draft-navarre-quic-flexicast section 11 requires FRAME_ENCODING_ERROR outside 1-RTT */
+            if (!quicly_flexicast_is_negotiated(conn) || epoch != QUICLY_EPOCH_1RTT) {
+                ret = QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
+                break;
+            }
+        }
+#endif
         /* check if frame is allowed, then process */
         if ((frame_handler->permitted_epochs & (1 << epoch)) == 0) {
             ret = QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;

@@ -189,6 +189,16 @@ QUICLY_CALLBACK_TYPE(quicly_error_t, stream_open, quicly_stream_t *stream);
  */
 QUICLY_CALLBACK_TYPE(void, receive_datagram_frame, quicly_conn_t *conn, ptls_iovec_t payload);
 /**
+ * called synchronously for flexicast control frames; frame->data.key.key borrows packet memory valid only during the callback.
+ * frames are delivered statelessly; callers must track per-flow sequence numbers and discard stale or duplicate updates.
+ */
+QUICLY_CALLBACK_TYPE(quicly_error_t, receive_flexicast_frame, quicly_conn_t *conn, const quicly_flexicast_frame_t *frame);
+/**
+ * called when a PATH_ACK frame arrives on a bound flexicast ack_path_id, with ack_delay scaled to milliseconds
+ */
+QUICLY_CALLBACK_TYPE(quicly_error_t, receive_flexicast_ack, quicly_conn_t *conn, uint64_t ack_path_id,
+                     const quicly_flexicast_flow_id_t *flow_id, const quicly_ack_frame_t *frame);
+/**
  * Called when the connection is closed (i.e., when entering the closing or draining state). Otherwise the callback is not called;
  * e.g., when `quicly_free` is called directly while the connection is in the connected state. Call `quicly_get_close_reason` to
  * obtain the details of the closure.
@@ -248,6 +258,7 @@ typedef struct st_quicly_crypto_engine_t {
      * header protection using `header_protect_ctx`. Quicly does not read or write the content of the UDP datagram payload after
      * this function is called. Therefore, an engine might retain the information provided by this function, and protect the packet
      * and the header at a later moment (e.g., hardware crypto offload).
+     * The unprotected first byte encodes the packet number length in its low two bits.
      */
     void (*encrypt_packet)(struct st_quicly_crypto_engine_t *engine, quicly_conn_t *conn, ptls_cipher_context_t *header_protect_ctx,
                            ptls_aead_context_t *packet_protect_ctx, ptls_iovec_t datagram, size_t first_byte_at,
@@ -337,6 +348,13 @@ typedef struct st_quicly_transport_parameters_t {
      * initial_max_path_id transport parameter (RFC 10069)
      */
     uint64_t initial_max_path_id;
+    /**
+     * address families supported by draft-navarre-quic-flexicast-03
+     */
+    struct {
+        uint8_t ipv4 : 1;
+        uint8_t ipv6 : 1;
+    } flexicast_support;
 } quicly_transport_parameters_t;
 
 typedef struct st_quicly_salt_t {
@@ -438,6 +456,14 @@ struct st_quicly_context_t {
      * callback for receiving datagram frame
      */
     quicly_receive_datagram_frame_t *receive_datagram_frame;
+    /**
+     * callback for draft-navarre-quic-flexicast control frames
+     */
+    quicly_receive_flexicast_frame_t *receive_flexicast_frame;
+    /**
+     * callback for PATH_ACK feedback referring to a bound flexicast flow
+     */
+    quicly_receive_flexicast_ack_t *receive_flexicast_ack;
     /**
      * callback called when a connection enters closing or draining
      */
@@ -696,7 +722,7 @@ struct st_quicly_conn_streamgroup_state_t {
             max_streams_bidi, max_streams_uni, data_blocked, stream_data_blocked, streams_blocked, new_connection_id,              \
             retire_connection_id, path_challenge, path_response, transport_close, application_close, handshake_done, datagram,     \
             ack_frequency, immediate_ack, reset_stream_at, path_ack, path_abandon, path_status, path_new_connection_id,            \
-            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked;                                              \
+            path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked, fc_announce, fc_state, fc_key;               \
     } num_frames_received, num_frames_sent;                                                                                        \
     struct {                                                                                                                       \
         /**                                                                                                                        \
@@ -932,7 +958,10 @@ typedef struct st_quicly_path_stats_t {
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_retire_connection_id, dir, apply)                                                      \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(max_path_id, dir, apply)                                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(paths_blocked, dir, apply)                                                                 \
-    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)                                                             \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_announce, dir, apply)                                                                   \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_state, dir, apply)                                                                      \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_key, dir, apply)
 
 #define QUICLY_STATS_FOREACH_TRANSPORT_COUNTERS(apply)                                                                             \
     apply(num_paths.created, "num-paths.created")                                                                                  \
@@ -1368,6 +1397,8 @@ const quicly_cid_t *quicly_get_remote_cid(quicly_conn_t *conn);
  *
  */
 static const quicly_transport_parameters_t *quicly_get_remote_transport_parameters(quicly_conn_t *conn);
+/* Current path-ID limit advertised by the peer, including MAX_PATH_ID updates. */
+static uint64_t quicly_get_remote_max_path_id(quicly_conn_t *conn);
 /**
  *
  */
@@ -1761,6 +1792,62 @@ size_t quicly_get_datagram_frame_mtu(quicly_conn_t *conn, size_t path_index);
 void quicly_datagram_scheduler_notify(quicly_conn_t *conn, size_t path_index);
 /* discards locally queued DATAGRAM frames on the specified path before send */
 void quicly_discard_datagram_frames(quicly_conn_t *conn, size_t path_index);
+#define QUICLY_MAX_FLEXICAST_ACK_BINDINGS 64
+#define QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES 4096
+#define QUICLY_MAX_FLEXICAST_FLOW_SEQS 4096
+
+#if QUICLY_HAVE_FLEXICAST
+/**
+ * returns whether flexicast and multipath are negotiated on the connection
+ */
+int quicly_flexicast_is_negotiated(quicly_conn_t *conn);
+/** Returns whether the given IP family was negotiated on this connection (4 or 6). */
+int quicly_flexicast_supports_ip_version(quicly_conn_t *conn, uint8_t ip_version);
+/**
+ * binds or unbinds a 1..20 byte flexicast flow_id to a dedicated nonzero ack_path_id within the negotiated multipath max_path_id
+ * limit, excluded from unicast paths. unbound ack_path_ids are retired into coalesced intervals for the connection lifetime;
+ * sequential allocation coalesces into one range without bound, while exceeding QUICLY_MAX_FLEXICAST_RETIRED_ACK_RANGES disjoint
+ * retired intervals returns QUICLY_ERROR_STATE_EXHAUSTION (replace the connection to reset retired IDs).
+ */
+quicly_error_t quicly_flexicast_bind_ack_path(quicly_conn_t *conn, uint64_t ack_path_id, const quicly_flexicast_flow_id_t *flow_id);
+/**
+ * server-only helper that reserves and binds the lowest unused nonzero ack_path_id for flow_id, advancing local.max_path_id
+ * (and scheduling MAX_PATH_ID) if needed without consuming unicast path slots; idempotent for an already bound flow_id.
+ */
+quicly_error_t quicly_flexicast_reserve_ack_path(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                                 uint64_t *ack_path_id);
+quicly_error_t quicly_flexicast_unbind_ack_path(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id);
+/**
+ * queues an ack-eliciting, retransmittable flexicast control frame on the unicast connection; sending FC_STATE supersedes and
+ * cancels any earlier pending FC_STATE for the same flow_id
+ */
+quicly_error_t quicly_flexicast_send_announce(quicly_conn_t *conn, const quicly_flexicast_announce_frame_t *frame);
+quicly_error_t quicly_flexicast_send_state(quicly_conn_t *conn, const quicly_flexicast_state_frame_t *frame);
+void quicly_flexicast_cancel_state(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id);
+/* discards queued control frames for this flow, including retransmissions and PATH_ACK feedback */
+void quicly_flexicast_cancel_flow_control(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id);
+/* true while a queued announcement for this flow is waiting to be sent or acknowledged */
+int quicly_flexicast_has_pending_announce(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id);
+/* returns the first send time (ms) when sequence is the latest FC_KEY sent on the current binding */
+int quicly_flexicast_get_key_sent_at(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t sequence,
+                                     int64_t *sent_at);
+/* true once a packet carrying this FC_KEY sequence or a later one is acknowledged on the current binding */
+int quicly_flexicast_is_key_acked(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id, uint64_t sequence);
+/* returns per-connection monotonic sequence floors for frames previously queued for flow_id */
+void quicly_flexicast_get_sent_sequences(const quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                         uint64_t *next_announce_seq, uint64_t *next_state_seq, uint64_t *next_key_seq);
+quicly_error_t quicly_flexicast_send_key(quicly_conn_t *conn, const quicly_flexicast_key_frame_t *frame);
+/**
+ * queues or refreshes coalesced PATH_ACK feedback on the bound ack_path_id for a flexicast flow_id
+ */
+quicly_error_t quicly_flexicast_send_path_ack(quicly_conn_t *conn, const quicly_flexicast_flow_id_t *flow_id,
+                                              const quicly_ranges_t *ranges, const uint64_t ecn_counts[3], uint64_t ack_delay_msec,
+                                              int64_t now);
+/**
+ * isolates unauthenticated multicast-flow receive errors from the unicast connection (never closes conn)
+ */
+quicly_error_t quicly_flexicast_handle_receive_error(quicly_conn_t *conn, int result);
+#endif
 /**
  * Sets CC to the specified type. Returns a boolean indicating if the operation was successful.
  */
@@ -1920,6 +2007,12 @@ inline const quicly_transport_parameters_t *quicly_get_remote_transport_paramete
 {
     struct _st_quicly_conn_public_t *c = (struct _st_quicly_conn_public_t *)conn;
     return &c->remote.transport_params;
+}
+
+inline uint64_t quicly_get_remote_max_path_id(quicly_conn_t *conn)
+{
+    struct _st_quicly_conn_public_t *c = (struct _st_quicly_conn_public_t *)conn;
+    return c->remote.max_path_id;
 }
 
 inline int quicly_is_client(quicly_conn_t *conn)
