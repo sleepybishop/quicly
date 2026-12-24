@@ -3935,6 +3935,7 @@ static void test_lossy_isolated(void)
     test_random_cipher = saved;
 }
 
+#include "multipath.h"
 
 int main(int argc, char **argv)
 {
@@ -4004,12 +4005,14 @@ int main(int argc, char **argv)
     subtest("maxsender", test_maxsender);
     subtest("pacer", test_pacer);
     subtest("sentmap", test_sentmap);
+    subtest("path-sentmap", test_path_sentmap);
     subtest("loss", test_loss);
     subtest("adjust-stream-frame-layout", test_adjust_stream_frame_layout);
     subtest("adjust-crypto-frame-layout", test_adjust_crypto_frame_layout);
     subtest("test-vector", test_vector);
     subtest("test-retry-aead", test_retry_aead);
     subtest("transport-parameters", test_transport_parameters);
+    subtest("multipath-nonce", test_multipath_nonce);
     subtest("cid", test_cid);
     subtest("rotate-local-cids", test_rotate_local_cids);
     subtest("simple", test_simple);
@@ -4075,6 +4078,15 @@ int main(int argc, char **argv)
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
 
+    subtest("multipath-negotiation", test_multipath_negotiation);
+    subtest("multipath-lazy-recovery", test_multipath_lazy_recovery);
+    subtest("multipath-state-isolation", test_multipath_state_isolation);
+    subtest("multipath-lifecycle", test_multipath_lifecycle);
+    subtest("multipath-scheduling", test_multipath_scheduling);
+    subtest("multipath-custom-recovery", test_multipath_custom_recovery);
+    subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
+    subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
+    subtest("multipath-bidirectional-blackout", test_multipath_bidirectional_blackout);
 
     subtest("stats-foreach", test_stats_foreach);
 
