@@ -3746,6 +3746,8 @@ static void test_stats_foreach(void)
 #undef CHECK
 }
 
+#include "bbr-native.h"
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
@@ -3876,6 +3878,24 @@ int main(int argc, char **argv)
     subtest("migration-during-handshake", test_migration_during_handshake);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
+    subtest("bbr", test_bbr);
+
+    /* BBR tests never inspect detached streams; release their buffers with the connection */
+    stream_callbacks.on_destroy = quicly_streambuf_destroy;
+    subtest("bbr-native-accounting", test_bbr_native);
+    subtest("bbr-switch-clock", test_bbr_switch_clock);
+    subtest("bbr-ack-switch", test_bbr_ack_switch);
+    subtest("bbr-ecn-episode-undo", test_bbr_ecn_episode_undo);
+    subtest("bbr-reordered-rounds", test_bbr_reordered_rounds);
+    subtest("bbr-queued-probe-loss", test_bbr_queued_probe_loss);
+    subtest("bbr-first-loss", test_bbr_first_loss);
+    subtest("bbr-switch-send-window", test_bbr_switch_send_window);
+    subtest("bbr-idle-restart", test_bbr_idle_restart);
+    subtest("bbr-blackout", test_bbr_blackout);
+    subtest("bbr-configuration", test_bbr_configuration);
+    subtest("bbr-log-trace", test_bbr_log_trace);
+    subtest("bbr-pacing-timeout-clock", test_bbr_pacing_timeout_clock);
+    stream_callbacks.on_destroy = on_destroy;
 
     subtest("stats-foreach", test_stats_foreach);
 

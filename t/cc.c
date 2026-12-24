@@ -1601,7 +1601,10 @@ static void test_abba_startup_and_switch(quicly_init_cc_t *init)
         cc.ssthresh = cc.cwnd;
         ok((*type)->cc_switch(&cc));
         ok(cc.type == *type && cc.conf->normalize_mtu && cc.conf->abba);
+        quicly_cc_t before_switch = cc;
         ok(original->cc_switch(&cc));
+        if (before_switch.type != cc.type && before_switch.type->cc_dispose != NULL)
+            before_switch.type->cc_dispose(&before_switch);
         ok(cc.type == original && cc.conf->normalize_mtu && cc.conf->abba);
         ok(cc.state.pico.abba.high.cwnd == 0);
     }

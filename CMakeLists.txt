@@ -51,6 +51,7 @@ SET(QUICLY_LIBRARY_FILES
     lib/frame.c
     lib/cc-cubic.c
     lib/cc-pico.c
+    lib/cc-bbr.c
     lib/defaults.c
     lib/local_cid.c
     lib/loss.c
@@ -67,6 +68,7 @@ SET(QUICLY_LIBRARY_FILES
 SET(UNITTEST_SOURCE_FILES
     deps/picotest/picotest.c
     t/bplus_ranges.c
+    t/bbr.c
     t/cc.c
     t/frame.c
     t/jumpstart.c
@@ -145,7 +147,7 @@ ADD_CUSTOM_TARGET(check
          WITH_DTRACE=${WITH_DTRACE} \
          exec prove --exec 'sh -c' -v ${CMAKE_CURRENT_BINARY_DIR}/*.t t/*.t"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS cli udpfw test.t
+    DEPENDS cli udpfw test.t simulator
     VERBATIM)
 
 IF (CMAKE_SYSTEM_NAME STREQUAL "Linux")

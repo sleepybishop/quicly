@@ -1484,6 +1484,10 @@ int main(int argc, char **argv)
             if (!parse_options(flow_argc, flow_argv, flow_ctx, &flow_delay, &flow_start, NULL, NULL, NULL, &flow_random_loss, NULL,
                                NULL, NULL, &flow_ack_scheduler_probability, &flow_ack_scheduler_delay, NULL))
                 exit(1);
+            if (flow_ctx->egress[0].cc.init_cc == &quicly_cc_bbr_init && flow_ctx->egress[0].ecn == QUICLY_ECN_MODE_L4S) {
+                fprintf(stderr, "BBR does not support --l4s\n");
+                exit(1);
+            }
             flow_argv[0] = saved_argv0;
             if (seg_end < argc)
                 argv[seg_end] = saved;

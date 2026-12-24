@@ -39,6 +39,7 @@
 #include "quicly/frame.h"
 #include "quicly/streambuf.h"
 #include "quicly/cc.h"
+#include "cc-bbr.h"
 #if QUICLY_USE_DTRACE
 #include "quicly-probes.h"
 #endif
@@ -553,6 +554,7 @@ struct st_quicly_conn_t {
          *
          */
         uint8_t lock_count;
+        uint8_t cc_switched;
         struct {
             /**
              * This cache is used to concatenate acked ranges of streams before processing them, reducing the frequency of function
@@ -1538,6 +1540,9 @@ quicly_error_t quicly_get_stats(quicly_conn_t *conn, quicly_stats_t *stats)
     stats->rtt = conn->egress.loss.rtt;
     stats->loss_thresholds = conn->egress.loss.thresholds;
     stats->cc = conn->egress.cc;
+    /* statistics are a value snapshot and never own controller allocations */
+    if (stats->cc.type->cc_dispose != NULL)
+        memset(&stats->cc.state, 0, sizeof(stats->cc.state));
     /* convert `exit_slow_start_at` to time spent since the connection was created */
     if (stats->cc.exit_slow_start_at != INT64_MAX) {
         assert(stats->cc.exit_slow_start_at >= conn->created_at);
@@ -1594,6 +1599,11 @@ static void update_idle_timeout(quicly_conn_t *conn, int is_in_receive)
     conn->idle_timeout.should_rearm_on_send = is_in_receive;
 }
 
+static int has_application_egress_keys(quicly_conn_t *conn)
+{
+    return conn->application != NULL && conn->application->cipher.egress.key.aead != NULL;
+}
+
 static int scheduler_can_send(quicly_conn_t *conn)
 {
     /* invoke the scheduler only when we are able to send stream data; skipping STATE_ACCEPTING is important as the application
@@ -1607,7 +1617,7 @@ static int scheduler_can_send(quicly_conn_t *conn)
     }
 
     /* scheduler would never have data to send, until application keys become available */
-    if (conn->application == NULL || conn->application->cipher.egress.key.aead == NULL)
+    if (!has_application_egress_keys(conn))
         return 0;
 
     int conn_is_saturated = !(conn->egress.max_data.sent < conn->egress.max_data.permitted);
@@ -1683,7 +1693,10 @@ static void enter_cc_limited(quicly_conn_t *conn)
  */
 static void exit_cc_limited(quicly_conn_t *conn)
 {
-    if (conn->egress.cc_limited_end_pn == UINT64_MAX && conn->egress.loss.sentmap.bytes_in_flight < conn->egress.cc.cwnd)
+    int app_limited = conn->egress.loss.sentmap.bytes_in_flight < conn->egress.cc.cwnd;
+    if (conn->egress.cc.type == &quicly_cc_type_bbr && app_limited)
+        quicly_bbr_set_app_limited(&conn->egress.cc, conn->egress.loss.sentmap.bytes_in_flight);
+    if (conn->egress.cc_limited_end_pn == UINT64_MAX && app_limited)
         conn->egress.cc_limited_end_pn = conn->egress.packet_number;
 }
 
@@ -2227,6 +2240,22 @@ static int delete_path(quicly_conn_t *conn, size_t path_index)
     return do_delete_path(conn, path);
 }
 
+static int cc_supports_ecn(quicly_conn_t *conn, const quicly_cc_type_t *type)
+{
+    return type != &quicly_cc_type_bbr || !is_l4s(conn);
+}
+
+static void configure_bbr(quicly_conn_t *conn)
+{
+    if (conn->egress.cc.type != &quicly_cc_type_bbr)
+        return;
+    /* A controller switch can originate inside a protocol callback or from the application. */
+    lock_now(conn, 1);
+    quicly_bbr_configure(&conn->egress.cc, conn->egress.max_udp_payload_size, conn->egress.loss.rtt.smoothed,
+                         conn->egress.packet_number, conn->stash.now_double, conn->super.ctx->tls->random_bytes);
+    unlock_now(conn);
+}
+
 /**
  * paths[0] (the default path) is freed and the path specified by `path_index` is promoted
  */
@@ -2250,8 +2279,20 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
     }
 
     /* reset CC (FIXME flush sentmap and reset loss recovery) */
-    conn->egress.cc.type->cc_init->cb(conn->egress.cc.type->cc_init, &conn->egress.cc, &get_egress_context(conn)->cc,
-                                      conn->egress.max_udp_payload_size, conn->stash.now);
+    if (conn->egress.cc.type == &quicly_cc_type_bbr) {
+        quicly_bbr_reset_path(&conn->egress.cc, &get_egress_context(conn)->cc, conn->egress.max_udp_payload_size, conn->stash.now);
+    } else if (conn->egress.cc.type->cc_dispose != NULL) {
+        quicly_cc_t next = {0};
+        conn->egress.cc.type->cc_init->cb(conn->egress.cc.type->cc_init, &next, &get_egress_context(conn)->cc,
+                                          conn->egress.max_udp_payload_size, conn->stash.now);
+        if (next.type == NULL)
+            return PTLS_ERROR_NO_MEMORY;
+        conn->egress.cc.type->cc_dispose(&conn->egress.cc);
+        conn->egress.cc = next;
+    } else {
+        conn->egress.cc.type->cc_init->cb(conn->egress.cc.type->cc_init, &conn->egress.cc, &get_egress_context(conn)->cc,
+                                          conn->egress.max_udp_payload_size, conn->stash.now);
+    }
     conn->egress.cc_limited_end_pn = 0;
 
     /* set jumpstart target */
@@ -2262,6 +2303,7 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
                     conn->egress.loss.rtt.smoothed < get_egress_context(conn)->loss.default_initial_rtt
                         ? conn->egress.loss.rtt.smoothed
                         : get_egress_context(conn)->loss.default_initial_rtt);
+    configure_bbr(conn);
 
     /* reset ratemeter */
     quicly_ratemeter_init(&conn->egress.ratemeter);
@@ -2376,6 +2418,8 @@ void quicly_free(quicly_conn_t *conn)
     quicly_maxsender_dispose(&conn->ingress.max_streams.uni);
     quicly_maxsender_dispose(&conn->ingress.max_streams.bidi);
     quicly_loss_dispose(&conn->egress.loss);
+    if (conn->egress.cc.type->cc_dispose != NULL)
+        conn->egress.cc.type->cc_dispose(&conn->egress.cc);
 
     kh_destroy(quicly_stream_t, conn->streams);
 
@@ -2895,15 +2939,16 @@ static int collect_transport_parameters(ptls_t *tls, struct st_ptls_handshake_pr
     return type == get_transport_parameters_extension_id(conn->super.version);
 }
 
-static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol_version, const char *server_name,
-                                        struct sockaddr *remote_addr, struct sockaddr *local_addr, ptls_iovec_t *remote_cid,
-                                        const quicly_cid_plaintext_t *local_cid, ptls_handshake_properties_t *handshake_properties,
-                                        void *appdata)
+static quicly_error_t create_connection(quicly_conn_t **result, quicly_context_t *ctx, uint32_t protocol_version,
+                                        const char *server_name, struct sockaddr *remote_addr, struct sockaddr *local_addr,
+                                        ptls_iovec_t *remote_cid, const quicly_cid_plaintext_t *local_cid,
+                                        ptls_handshake_properties_t *handshake_properties, void *appdata)
 {
     ptls_log_conn_state_t log_state_override;
     ptls_t *tls;
     quicly_conn_t *conn = NULL;
     quicly_pacer_t *pacer = NULL;
+    quicly_error_t ret = PTLS_ERROR_NO_MEMORY;
 
     /* consistency checks */
     assert(remote_addr != NULL && remote_addr->sa_family != AF_UNSPEC);
@@ -2924,7 +2969,7 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
         ptls_log_conn_state_override = NULL;
 
     if (tls == NULL)
-        return NULL;
+        return PTLS_ERROR_NO_MEMORY;
     if (server_name != NULL && ptls_set_server_name(tls, server_name, strlen(server_name)) != 0)
         goto Fail;
 
@@ -2936,8 +2981,6 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     conn->super.data = appdata;
     conn->egress.alt_ctx = select_with_ratio255(ctx->alt_egress_ratio, QUICLY_NUM_ALT_EGRESS, ctx->tls->random_bytes);
     lock_now(conn, 0);
-    if (get_egress_context(conn)->pacing && (pacer = malloc(sizeof(*pacer))) == NULL)
-        goto Fail;
     conn->created_at = conn->stash.now;
     conn->super.stats.handshake_confirmed_msec = UINT64_MAX;
     conn->super.stats.num_alt_egress = conn->egress.alt_ctx != 0;
@@ -2981,6 +3024,16 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     conn->egress.send_probe_at = INT64_MAX;
     get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &conn->egress.cc, &get_egress_context(conn)->cc,
                                              ctx->transport_params.max_udp_payload_size, conn->stash.now);
+    if (conn->egress.cc.type == NULL)
+        goto Fail;
+    if (!cc_supports_ecn(conn, conn->egress.cc.type)) {
+        ret = PTLS_ERROR_NOT_AVAILABLE;
+        goto Fail;
+    }
+    if ((get_egress_context(conn)->pacing || conn->egress.cc.type->cc_get_pacing != NULL) &&
+        (pacer = malloc(sizeof(*pacer))) == NULL)
+        goto Fail;
+    configure_bbr(conn);
     if (pacer != NULL) {
         conn->egress.pacer = pacer;
         quicly_pacer_reset(conn->egress.pacer);
@@ -3011,17 +3064,22 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
 
     update_open_count(conn->super.ctx, 1);
 
-    return conn;
+    *result = conn;
+    return 0;
 
 Fail:
     if (conn != NULL) {
         unlock_now(conn);
+        if (conn->streams != NULL)
+            kh_destroy(quicly_stream_t, conn->streams);
         free(conn->paths[0]);
+        if (conn->egress.cc.type != NULL && conn->egress.cc.type->cc_dispose != NULL)
+            conn->egress.cc.type->cc_dispose(&conn->egress.cc);
         free(conn);
     }
     free(pacer);
     ptls_free(tls);
-    return NULL;
+    return ret;
 }
 
 static int client_collected_extensions(ptls_t *tls, ptls_handshake_properties_t *properties, ptls_raw_extension_t *slots)
@@ -3123,11 +3181,9 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
         }
     }
 
-    if ((conn = create_connection(ctx, ctx->initial_version, server_name, dest_addr, src_addr, NULL, new_cid, handshake_properties,
-                                  appdata)) == NULL) {
-        ret = PTLS_ERROR_NO_MEMORY;
+    if ((ret = create_connection(&conn, ctx, ctx->initial_version, server_name, dest_addr, src_addr, NULL, new_cid,
+                                 handshake_properties, appdata)) != 0)
         goto Exit;
-    }
     conn->super.remote.address_validation.validated = 1;
     conn->super.remote.address_validation.send_probe = 1;
     if (address_token.len != 0) {
@@ -3251,6 +3307,9 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
     }
     if (conn->egress.max_udp_payload_size > conn->super.remote.transport_params.max_udp_payload_size)
         conn->egress.max_udp_payload_size = conn->super.remote.transport_params.max_udp_payload_size;
+
+    if (conn->egress.cc.type == &quicly_cc_type_bbr)
+        quicly_bbr_sync_mtu(&conn->egress.cc, conn->egress.max_udp_payload_size);
 
     /* set transport_parameters extension to be sent in EE */
     assert(properties->additional_extensions == NULL);
@@ -3458,6 +3517,20 @@ static quicly_error_t do_on_ack_ack(quicly_conn_t *conn, const quicly_sent_packe
     }
 
     return 0;
+}
+
+quicly_cc_t *quicly_cc_for_sent_packet(const quicly_sentmap_t *map, uint64_t pn, double *now)
+{
+    quicly_conn_t *conn = (quicly_conn_t *)((char *)map - offsetof(quicly_conn_t, egress.loss.sentmap));
+    *now = conn->stash.now_double;
+    return pn >= conn->egress.pn_path_start ? &conn->egress.cc : NULL;
+}
+
+static void log_bbr_event(quicly_conn_t *conn, quicly_bbr_log_event_t event, uint64_t pn, uint64_t bytes_lost)
+{
+    QUICLY_LOG_CONN(bbr, conn, {
+        quicly_bbr_log_fields(&conn->egress.cc, event, pn, bytes_lost, conn->stash.now_double, conn->egress.loss.rtt.smoothed);
+    });
 }
 
 static quicly_error_t on_ack_ack_ranges64(quicly_sentmap_t *map, const quicly_sent_packet_t *packet, int acked, quicly_sent_t *sent)
@@ -3757,8 +3830,15 @@ static quicly_error_t on_ack_retire_connection_id(quicly_sentmap_t *map, const q
     return 0;
 }
 
-static uint32_t calc_pacer_send_rate(quicly_conn_t *conn)
+static quicly_cc_pacing_t get_pacing(quicly_conn_t *conn)
 {
+    if (conn->egress.cc.type->cc_get_pacing != NULL) {
+        lock_now(conn, 1);
+        quicly_cc_pacing_t policy = conn->egress.cc.type->cc_get_pacing(&conn->egress.cc, conn->egress.loss.sentmap.bytes_in_flight,
+                                                                        conn->stash.now_double);
+        unlock_now(conn);
+        return policy;
+    }
     uint32_t multiplier;
 
     if (conn->egress.cc.num_loss_episodes == 0) {
@@ -3779,7 +3859,10 @@ static uint32_t calc_pacer_send_rate(quicly_conn_t *conn)
         multiplier = is_l4s(conn) ? ctx->pacing_multiplier_l4s : ctx->pacing_multiplier;
     }
 
-    return quicly_pacer_calc_send_rate(multiplier, conn->egress.cc.cwnd, conn->egress.loss.rtt.smoothed);
+    return (quicly_cc_pacing_t){
+        .bytes_per_msec = quicly_pacer_calc_send_rate(multiplier, conn->egress.cc.cwnd, conn->egress.loss.rtt.smoothed),
+        .next_change_at = INT64_MAX,
+    };
 }
 
 static int should_send_datagram_frame(quicly_conn_t *conn)
@@ -3862,8 +3945,25 @@ static int64_t pacer_can_send_at(quicly_conn_t *conn)
     if (conn->egress.pacer == NULL)
         return 0;
 
-    uint32_t bytes_per_msec = calc_pacer_send_rate(conn);
-    return quicly_pacer_can_send_at(conn->egress.pacer, bytes_per_msec, conn->egress.max_udp_payload_size);
+    uint16_t mtu = conn->egress.max_udp_payload_size;
+    int locked = conn->egress.cc.type->cc_get_pacing != NULL;
+    if (locked)
+        lock_now(conn, 1);
+    quicly_cc_pacing_t p = get_pacing(conn);
+    int64_t at = quicly_pacer_can_send_at_with_burst_limit(conn->egress.pacer, p.bytes_per_msec, mtu, p.limit_burst);
+    /* an idle controller can change its rate before the pacer would otherwise wake up */
+    if (p.next_change_at > conn->stash.now && p.next_change_at < at) {
+        quicly_cc_pacing_t next = conn->egress.cc.type->cc_get_pacing(&conn->egress.cc, conn->egress.loss.sentmap.bytes_in_flight,
+                                                                      (double)p.next_change_at);
+        int64_t post_at = quicly_pacer_can_send_at_with_burst_limit(conn->egress.pacer, next.bytes_per_msec, mtu, next.limit_burst);
+        if (post_at < p.next_change_at)
+            post_at = p.next_change_at;
+        if (post_at < at)
+            at = post_at;
+    }
+    if (locked)
+        unlock_now(conn);
+    return at;
 }
 
 int64_t quicly_get_first_timeout(quicly_conn_t *conn)
@@ -4015,6 +4115,8 @@ struct st_quicly_send_context_t {
      * That happens because the sender operates at packet-level rather than byte-level.
      */
     ssize_t send_window;
+    uint64_t send_window_min;
+    uint64_t send_window_cap;
     /**
      * location where next frame should be written
      */
@@ -4039,7 +4141,31 @@ struct st_quicly_send_context_t {
      * if `conn->egress.send_probe_at` should be recalculated
      */
     unsigned recalc_send_probe_at : 1;
+    unsigned restrict_sending : 1;
 };
+
+static void setup_send_window(quicly_conn_t *conn, quicly_send_context_t *s, uint64_t min_bytes, int restrict_sending)
+{
+    uint64_t pacer_window = SIZE_MAX, amp_window = calc_amplification_limit_allowance(conn);
+    if (conn->egress.pacer != NULL) {
+        quicly_cc_pacing_t p = get_pacing(conn);
+        pacer_window = quicly_pacer_get_window_with_burst_limit(conn->egress.pacer, conn->stash.now, p.bytes_per_msec,
+                                                                conn->egress.max_udp_payload_size, p.limit_burst);
+    }
+    s->send_window_min = min_bytes < amp_window ? min_bytes : amp_window;
+    s->send_window_cap = restrict_sending ? 0 : (pacer_window < amp_window ? pacer_window : amp_window);
+    s->restrict_sending = restrict_sending != 0;
+    s->send_window = calc_send_window(conn, min_bytes, amp_window, pacer_window, restrict_sending);
+    conn->stash.cc_switched = 0;
+}
+
+static int has_send_window(quicly_conn_t *conn, quicly_send_context_t *s)
+{
+    /* a callback can replace the controller mid-batch; preserve any remaining probe allowance */
+    if (conn->stash.cc_switched && s->send_window > 0)
+        setup_send_window(conn, s, s->send_window_min, s->restrict_sending);
+    return s->send_window > 0;
+}
 
 static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_context_t *s, int coalesced)
 {
@@ -4104,15 +4230,47 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
     if (s->target.ack_eliciting) {
         packet_bytes_in_flight = s->dst - s->target.first_byte_at;
         s->send_window -= packet_bytes_in_flight;
+        s->send_window_min = s->send_window_min > packet_bytes_in_flight ? s->send_window_min - packet_bytes_in_flight : 0;
     } else {
         packet_bytes_in_flight = 0;
     }
-    if (quicly_sentmap_is_open(&conn->egress.loss.sentmap))
+    int bbr_idle_send = 0;
+    if (quicly_sentmap_is_open(&conn->egress.loss.sentmap)) {
+        if (packet_bytes_in_flight != 0 && conn->egress.cc.type == &quicly_cc_type_bbr) {
+            bbr_idle_send = quicly_bbr_restarting_from_idle(&conn->egress.cc, conn->egress.loss.sentmap.bytes_in_flight);
+            quicly_error_t ret =
+                quicly_bbr_record_packet(&conn->egress.cc, &conn->egress.loss.sentmap, (uint16_t)packet_bytes_in_flight,
+                                         conn->egress.packet_number, conn->stash.now_double, !has_application_egress_keys(conn));
+            if (ret != 0)
+                return ret;
+        }
         quicly_sentmap_commit(&conn->egress.loss.sentmap, (uint16_t)packet_bytes_in_flight, on_promoted_path);
+    }
 
     if (packet_bytes_in_flight != 0) {
         assert(s->path_index == 0 && "CC governs path 0 and data is sent only on that path");
+        uint32_t prev_cwnd = conn->egress.cc.cwnd;
         conn->egress.cc.type->cc_on_sent(&conn->egress.cc, &conn->egress.loss, (uint32_t)packet_bytes_in_flight, conn->stash.now);
+        if (conn->egress.cc.cwnd < prev_cwnd) {
+            uint64_t rem_cwnd = conn->egress.cc.cwnd > conn->egress.loss.sentmap.bytes_in_flight
+                                    ? conn->egress.cc.cwnd - conn->egress.loss.sentmap.bytes_in_flight
+                                    : 0;
+            /* preserve any remaining PTO or loss-probe allowance */
+            if (rem_cwnd < s->send_window_min)
+                rem_cwnd = s->send_window_min;
+            if (s->send_window > 0 && (uint64_t)s->send_window > rem_cwnd)
+                s->send_window = (ssize_t)rem_cwnd;
+        }
+        if (bbr_idle_send) {
+            if (conn->egress.cc.cwnd > prev_cwnd && s->send_window_cap > packet_bytes_in_flight) {
+                uint64_t rem_cwnd = conn->egress.cc.cwnd - packet_bytes_in_flight;
+                uint64_t rem_cap = s->send_window_cap - packet_bytes_in_flight;
+                ssize_t expanded = (ssize_t)(rem_cap < rem_cwnd ? rem_cap : rem_cwnd);
+                if (expanded > s->send_window)
+                    s->send_window = expanded;
+            }
+            log_bbr_event(conn, QUICLY_BBR_LOG_IDLE_RESTART, conn->egress.packet_number, 0);
+        }
         if (conn->egress.pacer != NULL)
             quicly_pacer_consume_window(conn->egress.pacer, packet_bytes_in_flight);
     }
@@ -4189,7 +4347,9 @@ static quicly_error_t do_allocate_frame(quicly_conn_t *conn, quicly_send_context
     } else if (((*s->target.first_byte_at ^ s->current.first_byte) & QUICLY_PACKET_TYPE_BITMASK) != 0) {
         coalescible = QUICLY_PACKET_IS_LONG_HEADER(*s->target.first_byte_at);
     } else {
-        /* use the existing packet */
+        /* an ACK may already be open when the scheduler switches controllers */
+        if (conn->stash.cc_switched && frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING && !has_send_window(conn, s))
+            return QUICLY_ERROR_SENDBUF_FULL;
         goto TargetReady;
     }
 
@@ -4225,8 +4385,7 @@ static quicly_error_t do_allocate_frame(quicly_conn_t *conn, quicly_send_context
             return QUICLY_ERROR_SENDBUF_FULL;
         switch (frame_type) {
         case ALLOCATE_FRAME_TYPE_ACK_ELICITING:
-            /* note: send_window (ssize_t) can become negative; see doc-comment */
-            if (s->send_window <= 0)
+            if (!has_send_window(conn, s))
                 return QUICLY_ERROR_SENDBUF_FULL;
             break;
         case ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC:
@@ -4887,11 +5046,38 @@ static quicly_error_t mark_frames_on_pto(quicly_conn_t *conn, uint8_t ack_epoch,
     return 0;
 }
 
+static void log_cc_ack(quicly_conn_t *conn, size_t bytes_acked, uint64_t largest_acked)
+{
+    QUICLY_PROBE(QUICTRACE_CC_ACK, conn, conn->stash.now, &conn->egress.loss.rtt, conn->egress.cc.cwnd,
+                 conn->egress.loss.sentmap.bytes_in_flight);
+
+    QUICLY_PROBE(CC_ACK_RECEIVED, conn, conn->stash.now, largest_acked, bytes_acked, conn->egress.cc.cwnd,
+                 conn->egress.loss.sentmap.bytes_in_flight);
+    QUICLY_LOG_CONN(cc_ack_received, conn, {
+        PTLS_LOG_ELEMENT_NUMBER(largest_acked, largest_acked);
+        PTLS_LOG_ELEMENT_NUMBER(bytes_acked, bytes_acked);
+        PTLS_LOG_ELEMENT_NUMBER(cwnd, conn->egress.cc.cwnd);
+        PTLS_LOG_ELEMENT_NUMBER(inflight, conn->egress.loss.sentmap.bytes_in_flight);
+    });
+}
+
+static void notify_ack_to_cc(quicly_conn_t *conn, size_t bytes_acked, uint64_t largest_acked, uint64_t inflight, int cc_limited,
+                             const quicly_cc_ecn_counts_t *ecn_counts)
+{
+    conn->egress.cc.type->cc_on_acked(&conn->egress.cc, &conn->egress.loss, (uint32_t)bytes_acked, largest_acked,
+                                      (uint32_t)inflight, cc_limited, conn->egress.packet_number, conn->stash.now,
+                                      conn->egress.max_udp_payload_size,
+                                      conn->egress.ecn.state != QUICLY_ECN_OFF && is_l4s(conn) ? ecn_counts : NULL);
+    log_cc_ack(conn, bytes_acked, largest_acked);
+}
+
 static void notify_congestion_to_cc(quicly_conn_t *conn, uint16_t lost_bytes, uint64_t lost_pn, uint64_t next_pn)
 {
     if (conn->egress.pn_path_start <= lost_pn) {
         conn->egress.cc.type->cc_on_lost(&conn->egress.cc, &conn->egress.loss, lost_bytes, lost_pn, next_pn, conn->stash.now,
                                          conn->egress.max_udp_payload_size);
+        if (conn->egress.cc.type == &quicly_cc_type_bbr && quicly_bbr_loss_was_notified(&conn->egress.cc))
+            log_bbr_event(conn, lost_bytes != 0 ? QUICLY_BBR_LOG_LOSS : QUICLY_BBR_LOG_ECN_CE, lost_pn, lost_bytes);
         QUICLY_PROBE(CC_CONGESTION, conn, conn->stash.now, lost_pn + 1, conn->egress.loss.sentmap.bytes_in_flight,
                      conn->egress.cc.cwnd);
         QUICLY_LOG_CONN(cc_congestion, conn, {
@@ -5828,16 +6014,7 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
         /* TODO reset CC? */
     }
 
-    { /* calculate send window */
-        uint64_t pacer_window = SIZE_MAX;
-        if (conn->egress.pacer != NULL) {
-            uint32_t bytes_per_msec = calc_pacer_send_rate(conn);
-            pacer_window =
-                quicly_pacer_get_window(conn->egress.pacer, conn->stash.now, bytes_per_msec, conn->egress.max_udp_payload_size);
-        }
-        s->send_window = calc_send_window(conn, min_packets_to_send * conn->egress.max_udp_payload_size,
-                                          calc_amplification_limit_allowance(conn), pacer_window, restrict_sending);
-    }
+    setup_send_window(conn, s, (uint64_t)min_packets_to_send * conn->egress.max_udp_payload_size, restrict_sending);
 
     orig_bytes_inflight = conn->egress.loss.sentmap.bytes_in_flight;
 
@@ -6107,7 +6284,27 @@ void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, s
 
 int quicly_set_cc(quicly_conn_t *conn, quicly_cc_type_t *cc)
 {
-    return cc->cc_switch(&conn->egress.cc);
+    quicly_cc_t next = conn->egress.cc;
+    if (!cc->cc_switch(&next))
+        return 0;
+    if (!cc_supports_ecn(conn, next.type) || (next.type->cc_get_pacing != NULL && conn->egress.pacer == NULL)) {
+        if (conn->egress.cc.type != next.type && next.type->cc_dispose != NULL)
+            next.type->cc_dispose(&next);
+        return 0;
+    }
+    quicly_cc_type_t *prev = conn->egress.cc.type;
+    if (prev != next.type && prev->cc_dispose != NULL)
+        prev->cc_dispose(&conn->egress.cc);
+    conn->egress.cc = next;
+    if (prev != next.type) {
+        conn->stash.cc_switched = 1;
+        configure_bbr(conn);
+    }
+    if (next.type->cc_get_pacing == NULL && !get_egress_context(conn)->pacing && conn->egress.pacer != NULL) {
+        free(conn->egress.pacer);
+        conn->egress.pacer = NULL;
+    }
+    return 1;
 }
 
 int quicly_get_alt_egress(quicly_conn_t *conn)
@@ -6709,6 +6906,9 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     if (frame.largest_acknowledged >= conn->egress.packet_number)
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
+    if (conn->egress.cc.type == &quicly_cc_type_bbr)
+        quicly_bbr_begin_ack(&conn->egress.cc, conn->stash.now_double);
+
     uint64_t pn_acked = frame.smallest_acknowledged;
 
     switch (state->epoch) {
@@ -6824,33 +7024,44 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
 
     /* Update loss detection engine on ack. The function uses ack_delay only when the largest_newly_acked is also the largest acked
      * so far. So, it does not matter if the ack_delay being passed in does not apply to the largest_newly_acked. */
+    uint64_t prev_largest_acked_plus1 = conn->egress.loss.largest_acked_packet_plus1.all_;
     quicly_loss_on_ack_received(&conn->egress.loss, largest_newly_acked.pn, largest_late_acked, conn->egress.packet_number,
                                 state->epoch, conn->stash.now_double, largest_newly_acked.sent_at, frame.ack_delay,
                                 includes_ack_eliciting ? includes_late_ack ? QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING_LATE_ACK
                                                                            : QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING
                                                        : QUICLY_LOSS_ACK_RECEIVED_KIND_NON_ACK_ELICITING);
 
-    /* OnPacketAcked and OnPacketAckedCC */
-    conn->egress.cc.type->cc_on_acked(&conn->egress.cc, &conn->egress.loss, (uint32_t)bytes_acked, frame.largest_acknowledged,
-                                      (uint32_t)(conn->egress.loss.sentmap.bytes_in_flight + bytes_acked), cc_limited,
-                                      conn->egress.packet_number, conn->stash.now, conn->egress.max_udp_payload_size,
-                                      conn->egress.ecn.state != QUICLY_ECN_OFF && is_l4s(conn) ? &ecn_counts : NULL);
-    QUICLY_PROBE(QUICTRACE_CC_ACK, conn, conn->stash.now, &conn->egress.loss.rtt, conn->egress.cc.cwnd,
-                 conn->egress.loss.sentmap.bytes_in_flight);
-
-    QUICLY_PROBE(CC_ACK_RECEIVED, conn, conn->stash.now, frame.largest_acknowledged, bytes_acked, conn->egress.cc.cwnd,
-                 conn->egress.loss.sentmap.bytes_in_flight);
-    QUICLY_LOG_CONN(cc_ack_received, conn, {
-        PTLS_LOG_ELEMENT_NUMBER(largest_acked, frame.largest_acknowledged);
-        PTLS_LOG_ELEMENT_NUMBER(bytes_acked, bytes_acked);
-        PTLS_LOG_ELEMENT_NUMBER(cwnd, conn->egress.cc.cwnd);
-        PTLS_LOG_ELEMENT_NUMBER(inflight, conn->egress.loss.sentmap.bytes_in_flight);
-    });
+    /* Keep the dispatch phase stable even if an application tracer switches controllers. */
+    int defer_ack = conn->egress.cc.type == &quicly_cc_type_bbr;
+    /* BBR needs the losses attributed to this ACK before updating the model */
+    if (defer_ack) {
+        if (includes_ack_eliciting && conn->egress.loss.largest_acked_packet_plus1.all_ != prev_largest_acked_plus1)
+            quicly_bbr_update_rtt(&conn->egress.cc, conn->egress.loss.rtt.latest, largest_newly_acked.sent_at,
+                                  conn->stash.now_double);
+    } else {
+        notify_ack_to_cc(conn, bytes_acked, frame.largest_acknowledged, conn->egress.loss.sentmap.bytes_in_flight + bytes_acked,
+                         cc_limited, &ecn_counts);
+    }
 
     /* loss-detection  */
     if ((ret = quicly_loss_detect_loss(&conn->egress.loss, conn->stash.now, conn->super.remote.transport_params.max_ack_delay,
                                        conn->initial == NULL && conn->handshake == NULL, on_loss_detected)) != 0)
         return ret;
+
+    /* Deliver a deferred ACK once, including when loss tracing replaced its controller. */
+    if (defer_ack) {
+        if (conn->egress.cc.type == &quicly_cc_type_bbr) {
+            quicly_bbr_set_ack_ecn(&conn->egress.cc, &ecn_counts);
+            notify_ack_to_cc(conn, bytes_acked, frame.largest_acknowledged, conn->egress.loss.sentmap.bytes_in_flight, cc_limited,
+                             &ecn_counts);
+            /* notify_ack_to_cc invokes application tracing, which can dispose of BBR. */
+            if (conn->egress.cc.type == &quicly_cc_type_bbr &&
+                (largest_newly_acked.pn != UINT64_MAX || quicly_bbr_ack_changed_loss(&conn->egress.cc)))
+                log_bbr_event(conn, QUICLY_BBR_LOG_ACK, frame.largest_acknowledged, 0);
+        } else {
+            log_cc_ack(conn, bytes_acked, frame.largest_acknowledged);
+        }
+    }
 
     /* ECN: report CE as congestion; for L4S, the counts have already been fed to the marking estimator through `cc_on_acked` */
     if (ecn_counts.ce != 0)
@@ -7716,11 +7927,9 @@ quicly_error_t quicly_accept(quicly_conn_t **conn, quicly_context_t *ctx, struct
     }
 
     /* create connection */
-    if ((*conn = create_connection(ctx, packet->version, NULL, src_addr, dest_addr, &packet->cid.src, new_cid, handshake_properties,
-                                   appdata)) == NULL) {
-        ret = PTLS_ERROR_NO_MEMORY;
+    if ((ret = create_connection(conn, ctx, packet->version, NULL, src_addr, dest_addr, &packet->cid.src, new_cid,
+                                 handshake_properties, appdata)) != 0)
         goto Exit;
-    }
     /* record that paths[0] was born on an inferior path; observational only, as the packet accepting the connection is never
      * passed to `do_receive` and hence is counted by neither of the two counters that are updated there */
     (*conn)->super.stats.num_paths.accepted_on_inferior_path = packet->inferior_path;
