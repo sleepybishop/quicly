@@ -1504,7 +1504,7 @@ static void test_rtt_filters_growth_and_probe_rtt(void)
 
 static void test_overflow_and_loss_pacing_regressions(void)
 {
-    quicly_cc_t cc;
+    quicly_cc_t cc = {0};
     quicly_loss_t loss;
     quicly_bbr_packet_t p[4];
 
