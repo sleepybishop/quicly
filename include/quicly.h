@@ -342,8 +342,8 @@ typedef struct st_quicly_transport_parameters_t {
      */
     uint16_t max_ack_delay;
     /**
-     * Delayed-ack extension. UINT64_MAX indicates that the extension is disabled or that the peer does not support it. Any local
-     * value other than UINT64_MAX indicates that the use of the extension should be negotiated.
+     * Minimum ACK delay in microseconds, or UINT64_MAX if the ACK Frequency extension is disabled or absent.
+     * In the local context, zero selects the 1 ms default. Other enabled values are capped at QUICLY_LOCAL_MAX_ACK_DELAY * 1000.
      */
     uint64_t min_ack_delay_usec;
     /**

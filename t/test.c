@@ -2836,6 +2836,228 @@ static void test_ack_for_unsent_pn(void)
     quicly_free(server);
 }
 
+static quicly_error_t test_receive_ack_frequency(quicly_conn_t *conn, uint64_t sequence, uint64_t max_ack_delay)
+{
+    uint8_t buf[QUICLY_ACK_FREQUENCY_FRAME_CAPACITY];
+    const uint8_t *src = buf, *end = quicly_encode_ack_frequency_frame(buf, sequence, 10, max_ack_delay, 1);
+    uint64_t frame_type = quicly_decodev(&src, end);
+    struct st_quicly_handle_payload_state_t state = {.src = src, .end = end, .epoch = QUICLY_EPOCH_1RTT, .frame_type = frame_type};
+    lock_now(conn, 0);
+    quicly_error_t ret = handle_ack_frequency_frame(conn, &state);
+    unlock_now(conn);
+    return ret;
+}
+
+static quicly_error_t test_transmit_ack_frequency(quicly_conn_t *src, quicly_conn_t *dst, uint64_t sequence,
+                                                  uint64_t packet_tolerance, uint64_t max_ack_delay, uint64_t reordering_threshold)
+{
+    quicly_send_context_t s;
+    struct iovec datagram;
+    uint8_t buf[quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded;
+
+    test_setup_send_context(src, &s, &datagram, buf, sizeof(buf));
+    ok(do_allocate_frame(src, &s, QUICLY_ACK_FREQUENCY_FRAME_CAPACITY, ALLOCATE_FRAME_TYPE_ACK_ELICITING) == 0);
+    s.dst = quicly_encode_ack_frequency_frame(s.dst, sequence, packet_tolerance, max_ack_delay, reordering_threshold);
+    ok(commit_send_packet(src, &s, 0) == 0);
+    update_send_alarm(src, scheduler_can_send(src), src->path_spaces[0]);
+    unlock_now(src);
+
+    ok(decode_packets(&decoded, &datagram, 1) == 1);
+    return quicly_receive(dst, NULL, &fake_address.sa, &decoded);
+}
+
+static void test_ack_frequency_delay(void)
+{
+    quicly_conn_t *client, *server;
+    quicly_stream_t *stream;
+    int64_t received_at;
+
+    test_setup_connected_peers(&client, &server);
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_get_remote_transport_parameters(client)->min_ack_delay_usec == 1000);
+    ok(server->application->super.max_ack_delay == QUICLY_DELAYED_ACK_TIMEOUT);
+
+    /* real 1-RTT packet when idle: ACK_FREQUENCY updates max_ack_delay before scheduling its own ACK */
+    ok(test_transmit_ack_frequency(client, server, 0, 10, 50000, ((uint64_t)1 << 32) + 1) == 0);
+    ok(server->application->super.reordering_threshold == UINT32_MAX);
+    received_at = quic_now;
+    ok(quicly_get_first_timeout(server) == received_at + 50);
+    quic_now += 25;
+    ok(transmit(server, client) == 0);
+    quic_now += 25;
+    ok(transmit(server, client) == 1);
+    ok(server->application->super.unacked_count == 0);
+
+    /* real 1-RTT packet while pending: shorten below 25ms default, measured from first unacked packet */
+    ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
+    ok(transmit(client, server) == 1);
+    received_at = quic_now;
+    ok(quicly_get_first_timeout(server) == received_at + 50);
+    quic_now += 2;
+    ok(test_transmit_ack_frequency(client, server, 1, 10, 5000, 1) == 0);
+    ok(quicly_get_first_timeout(server) == received_at + 5);
+    quic_now += 2;
+    ok(transmit(server, client) == 0);
+    quic_now += 1;
+    ok(transmit(server, client) == 1);
+    ok(server->application->super.unacked_count == 0);
+
+    /* increasing delay preserves an earlier deadline; stale or duplicate sequences are ignored */
+    ok(test_receive_ack_frequency(server, 2, 50000) == 0);
+    ok(quicly_streambuf_egress_write(stream, "b", 1) == 0);
+    ok(transmit(client, server) == 1);
+    received_at = quic_now;
+    ok(quicly_get_first_timeout(server) == received_at + 50);
+    quic_now += 20;
+    ok(test_receive_ack_frequency(server, 3, 30000) == 0);
+    ok(quicly_get_first_timeout(server) == received_at + 30);
+    ok(test_receive_ack_frequency(server, 4, 80000) == 0);
+    ok(quicly_get_first_timeout(server) == received_at + 30);
+    ok(test_receive_ack_frequency(server, 4, 25000) == 0);
+    ok(test_receive_ack_frequency(server, 3, 25000) == 0);
+    ok(server->application->super.max_ack_delay == 80);
+    ok(quicly_get_first_timeout(server) == received_at + 30);
+    quic_now += 10;
+    ok(transmit(server, client) == 1);
+
+    /* next ACK cycle uses fresh receipt time; shortening delay can make pending ACK due immediately */
+    ok(quicly_streambuf_egress_write(stream, "c", 1) == 0);
+    ok(transmit(client, server) == 1);
+    received_at = quic_now;
+    ok(quicly_get_first_timeout(server) == received_at + 80);
+    quic_now += 40;
+    ok(test_receive_ack_frequency(server, 5, 1000) == 0);
+    ok(quicly_get_first_timeout(server) <= quic_now);
+    ok(transmit(server, client) == 1);
+
+    /* preserve microseconds until absolute deadline is truncated to millisecond timer */
+    ok(test_receive_ack_frequency(server, 6, 25500) == 0);
+    quic_now_submillisec = 0.75;
+    ok(quicly_streambuf_egress_write(stream, "d", 1) == 0);
+    ok(transmit(client, server) == 1);
+    received_at = quic_now;
+    ok(quicly_get_first_timeout(server) == received_at + 26);
+    quic_now_submillisec = 0;
+    quic_now += 25;
+    ok(transmit(server, client) == 0);
+    quic_now += 1;
+    ok(transmit(server, client) == 1);
+
+    /* larger delay request must not cancel an immediate ACK */
+    ok(quicly_streambuf_egress_write(stream, "e", 1) == 0);
+    ok(transmit(client, server) == 1);
+    lock_now(server, 0);
+    struct st_quicly_handle_payload_state_t state = {.epoch = QUICLY_EPOCH_1RTT, .path_index = 0};
+    ok(handle_immediate_ack_frame(server, &state) == 0);
+    unlock_now(server);
+    ok(test_receive_ack_frequency(server, 7, 100000) == 0);
+    ok(quicly_get_first_timeout(server) == quic_now);
+    ok(transmit(server, client) == 1);
+
+    /* invalid requests leave the latest accepted policy in force */
+    ok(test_receive_ack_frequency(server, 8, 999) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+    ok(test_receive_ack_frequency(server, 8, (1 << 14) * 1000) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+    ok(server->ingress.ack_frequency.next_sequence == 8);
+    ok(server->application->super.max_ack_delay == 100);
+
+    quicly_stream_callbacks_t callbacks = stream_callbacks;
+    callbacks.on_destroy = quicly_streambuf_destroy;
+    stream->callbacks = &callbacks;
+    quicly_get_stream(server, stream->stream_id)->callbacks = &callbacks;
+    quicly_free(client);
+    quicly_free(server);
+
+    /* The limits advertised by these connections survive changes to the shared context. */
+    const uint64_t saved_min_ack_delay = quic_ctx.transport_params.min_ack_delay_usec;
+    static const struct {
+        uint64_t configured, advertised;
+    } cases[] = {{750, 750}, {5000, 5000}, {UINT64_MAX - 1, QUICLY_LOCAL_MAX_ACK_DELAY * 1000}, {UINT64_MAX, UINT64_MAX}};
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
+        quic_ctx.transport_params.min_ack_delay_usec = cases[i].configured;
+        test_setup_connected_peers(&client, &server);
+        ok(quicly_get_remote_transport_parameters(client)->min_ack_delay_usec == cases[i].advertised);
+        ok(quicly_get_remote_transport_parameters(server)->min_ack_delay_usec == cases[i].advertised);
+
+        if (cases[i].advertised == UINT64_MAX) {
+            quic_ctx.transport_params.min_ack_delay_usec = 0;
+            ok(test_receive_ack_frequency(server, 0, 25000) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+            lock_now(client, 0);
+            ok(handle_immediate_ack_frame(client, &state) == QUICLY_TRANSPORT_ERROR_FRAME_ENCODING);
+            unlock_now(client);
+        } else {
+            quic_ctx.transport_params.min_ack_delay_usec = UINT64_MAX;
+            ok(test_receive_ack_frequency(server, 0, cases[i].advertised - 1) == QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION);
+            ok(test_transmit_ack_frequency(client, server, 0, 10, cases[i].advertised, 1) == 0);
+            ok(server->application->super.max_ack_delay == cases[i].advertised / 1000.0);
+            lock_now(client, 0);
+            ok(handle_immediate_ack_frame(client, &state) == 0);
+            unlock_now(client);
+        }
+
+        quicly_free(client);
+        quicly_free(server);
+    }
+    quic_ctx.transport_params.min_ack_delay_usec = saved_min_ack_delay;
+
+    { /* handshake ACKs remain immediate after 1-RTT ACK_FREQUENCY raises max_ack_delay */
+        quicly_conn_t *hs_client, *hs_server;
+        quicly_address_t dest, src;
+        struct iovec datagrams[8];
+        uint8_t packetsbuf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+        quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 4];
+        size_t num_datagrams;
+
+        ok(quicly_connect(&hs_client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0),
+                          NULL, NULL, NULL) == 0);
+        num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(hs_client, &dest, &src, datagrams, &num_datagrams, packetsbuf, sizeof(packetsbuf)) == 0);
+        ok(num_datagrams == 1);
+        ok(decode_packets(decoded, datagrams, 1) == 1);
+        ok(quicly_accept(&hs_server, &quic_ctx, NULL, &fake_address.sa, decoded, NULL, new_master_id(), NULL, NULL) == 0);
+
+        quic_now += 100;
+        ok(transmit(hs_server, hs_client) > 0);
+        ok(hs_client->handshake != NULL);
+        ok(hs_server->handshake != NULL);
+        num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(hs_client, &dest, &src, datagrams, &num_datagrams, packetsbuf, sizeof(packetsbuf)) == 0);
+        ok(num_datagrams > 0);
+        ok(hs_client->application->super.send_ack_at == INT64_MAX);
+
+        ok(test_transmit_ack_frequency(hs_server, hs_client, 0, 10, 50000, 1) == 0);
+        received_at = quic_now;
+        ok(quicly_get_first_timeout(hs_client) == received_at + 50);
+
+        quic_now += 5;
+        quicly_send_context_t s = {
+            .current.first_byte = -1,
+            .datagrams = datagrams,
+            .max_datagrams = 1,
+            .payload_buf = {.datagram = packetsbuf, .end = packetsbuf + quic_ctx.transport_params.max_udp_payload_size},
+            .send_window = quic_ctx.transport_params.max_udp_payload_size,
+            .dcid = get_dcid(hs_server, 0),
+        };
+        lock_now(hs_server, 0);
+        ok(setup_send_space(hs_server, QUICLY_EPOCH_HANDSHAKE, &s) != NULL);
+        ok(do_allocate_frame(hs_server, &s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING) == 0);
+        *s.dst++ = QUICLY_FRAME_TYPE_PING;
+        ok(commit_send_packet(hs_server, &s, 0) == 0);
+        update_send_alarm(hs_server, scheduler_can_send(hs_server), hs_server->path_spaces[0]);
+        unlock_now(hs_server);
+
+        ok(decode_packets(decoded, datagrams, 1) == 1);
+        ok(quicly_receive(hs_client, NULL, &fake_address.sa, decoded) == 0);
+        ok(hs_client->handshake->super.max_ack_delay == QUICLY_DELAYED_ACK_TIMEOUT);
+        ok(quicly_get_first_timeout(hs_client) == quic_now);
+        ok(transmit(hs_client, hs_server) > 0);
+        ok(hs_client->handshake != NULL && hs_client->handshake->super.unacked_count == 0);
+
+        quicly_free(hs_client);
+        quicly_free(hs_server);
+    }
+}
+
 /* Queues `num_frames` DATAGRAM frames of 1000 bytes each, and returns the number of datagrams the server sends. */
 static size_t datagram_frame_amplification_send(quicly_conn_t *server, size_t num_frames)
 {
@@ -7409,6 +7631,7 @@ int main(int argc, char **argv)
     subtest("frames-for-unopened-local-stream", test_frames_for_unopened_local_stream);
     subtest("frames-opening-peer-stream", test_frames_opening_peer_stream);
     subtest("ack-frequency", test_ack_frequency);
+    subtest("ack-frequency-delay", test_ack_frequency_delay);
     subtest("cc", test_cc);
     subtest("cc-limited-drain-and-resume", test_cc_limited_drain_and_resume);
     subtest("fractional-rtt-measurement", test_fractional_rtt_measurement);

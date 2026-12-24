@@ -188,6 +188,15 @@ subtest "0-rtt" => sub {
     my $resp = `$cli -s $tempdir/session -p /12 127.0.0.1 $port 2> /dev/null`;
     is $resp, "hello world\n";
     ok -e "$tempdir/session", "session saved";
+    my ($token, $ticket, $params) = unpack "(n/a*)3", slurp_file("$tempdir/session");
+    my $min_ack_delay_id = pack "H*", "c0000000ff04de1b";
+    is index($params, $min_ack_delay_id), -1, "min_ack_delay omitted from saved parameters";
+
+    # Older clients saved min_ack_delay = 25000 us. Resume with that ticket format.
+    open my $fh, ">", "$tempdir/session" or die "failed to open $tempdir/session:$!";
+    print $fh pack "(n/a*)3", $token, $ticket, $params . $min_ack_delay_id . pack("CN", 4, 0x800061a8);
+    close $fh or die "failed to write $tempdir/session:$!";
+
     # Keep the request alive long enough to receive the delayed ACK for the 0-RTT packet. A tiny response can let the client close
     # immediately after receiving the response, before that ACK arrives.
     system "$cli -s $tempdir/session -e $tempdir/events -p /100000 127.0.0.1 $port > /dev/null 2>&1";
