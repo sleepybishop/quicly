@@ -3707,12 +3707,17 @@ static void test_datagram_commit_close(void)
     };
     static quicly_receive_datagram_frame_t rx_cb = {test_dgram_sched_rx};
     const struct {
+        size_t controls;
         int stream, reset, custom_scheduler;
     } cases[] = {
         {0},
         {.stream = 1},
         {.stream = 1, .reset = 1},
         {.stream = 1, .reset = 1, .custom_scheduler = 1},
+#if QUICLY_HAVE_FLEXICAST
+        {.controls = 1},
+        {.controls = 80},
+#endif
     };
     for (size_t c = 0; c < PTLS_ELEMENTSOF(cases); ++c) {
         for (int variable = 0; variable != 2; ++variable) {
@@ -3729,11 +3734,29 @@ static void test_datagram_commit_close(void)
                 }
                 quic_ctx.allow_variable_datagram_sizes = variable;
                 quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+#if QUICLY_HAVE_FLEXICAST
+                static quicly_receive_flexicast_frame_t control_cb = {test_receive_flexicast_control};
+                quic_ctx.transport_params.flexicast_support.ipv4 = 1;
+                quic_ctx.receive_flexicast_frame = &control_cb;
+                memset(flexicast_control_received, 0, sizeof(flexicast_control_received));
+#endif
                 quicly_conn_t *client, *server;
                 (void)setup_multipath_scheduling_peers(&client, &server, &quicly_default_path_scheduler);
                 test_dgram_sched_state_t st = {.owner = client}, rx_st = {.owner = server};
                 *quicly_get_data(client) = &st;
                 *quicly_get_data(server) = &rx_st;
+#if QUICLY_HAVE_FLEXICAST
+                /* deliver controls without returning ACKs: close expires and requeues these sentmap entries */
+                for (size_t i = 1; i <= cases[c].controls; ++i) {
+                    quicly_flexicast_state_frame_t frame = {
+                        .flow_id = {.len = 20, .bytes = {0xfc, i}}, .sequence = 1, .action = QUICLY_FLEXICAST_STATE_JOIN};
+                    ok(quicly_flexicast_send_state(client, &frame) == 0);
+                }
+                if (cases[c].controls != 0)
+                    ok(transmit_multipath(client, server) != 0);
+                ok(flexicast_control_received[1] == cases[c].controls);
+                ok(client->super.stats.num_frames_sent.fc_state == cases[c].controls);
+#endif
                 if (cases[c].stream) {
                     /* allocating the STREAM frame commits the full DATAGRAM after the scheduler pops the stream */
                     quicly_stream_t *stream;
@@ -3759,12 +3782,19 @@ static void test_datagram_commit_close(void)
                 deliver_multipath_datagrams(server, &dest.sa, &src.sa, datagrams, num);
                 ok(rx_st.rx_count == 1 && rx_st.last_rx_len == payload_len && rx_st.last_rx[0] == 0x60);
                 ok(quicly_get_state(server) == QUICLY_STATE_CONNECTED);
+#if QUICLY_HAVE_FLEXICAST
+                ok(flexicast_control_received[1] == cases[c].controls);
+                ok(client->super.stats.num_frames_sent.fc_state == cases[c].controls);
+#endif
                 ok(quicly_get_first_timeout(client) <= quic_now);
                 num = capacity;
                 ok(quicly_send(client, &dest, &src, datagrams, &num, storage, sizeof(storage)) == 0);
                 ok(num != 0);
                 deliver_multipath_datagrams(server, &dest.sa, &src.sa, datagrams, num);
                 ok(quicly_get_state(server) == QUICLY_STATE_DRAINING);
+#if QUICLY_HAVE_FLEXICAST
+                ok(flexicast_control_received[1] == cases[c].controls);
+#endif
                 free_multipath_regression_peers(client, server, saved);
             }
         }
