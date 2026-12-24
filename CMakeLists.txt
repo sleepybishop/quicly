@@ -88,12 +88,14 @@ SET(UNITTEST_SOURCE_FILES
 IF (BUILD_FLEXICAST)
     SET(FLEXICAST_LIBRARY_FILES
         lib/flexicast.c
-        lib/flexicast_cc_multicast.c)
+        lib/flexicast_cc_multicast.c
+        lib/flexicast_session.c)
     LIST(APPEND UNITTEST_SOURCE_FILES
         t/flexicast.c
         t/flexicast-cc-regression.c
         t/flexicast-crypto.c
-        t/flexicast-packet.c)
+        t/flexicast-packet.c
+        t/flexicast-session.c)
 ENDIF ()
 
 IF (WITH_DTRACE)

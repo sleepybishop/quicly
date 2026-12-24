@@ -5148,6 +5148,7 @@ int main(int argc, char **argv)
         subtest("flexicast-control-exchange", test_flexicast_control_exchange);
         subtest("flexicast-control-send-timing", test_flexicast_control_send_timing);
         subtest("flexicast-receive-error", test_flexicast_receive_error);
+        subtest("flexicast-session", test_flexicast_session);
         subtest("flexicast-replacement-path", test_flexicast_replacement_path);
         goto Exit;
     }
@@ -5217,6 +5218,7 @@ int main(int argc, char **argv)
     subtest("flexicast-control-exchange", test_flexicast_control_exchange);
     subtest("flexicast-control-send-timing", test_flexicast_control_send_timing);
     subtest("flexicast-receive-error", test_flexicast_receive_error);
+    subtest("flexicast-session", test_flexicast_session);
     subtest("flexicast-replacement-path", test_flexicast_replacement_path);
 #endif
 
