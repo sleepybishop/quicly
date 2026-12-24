@@ -133,9 +133,7 @@ static void test_pn_detection(void)
 static void test_slow_cert_verify(void)
 {
     quicly_loss_t loss;
-    double last_retransmittable_sent_at;
-    size_t min_packets_to_send;
-    int restrict_sending;
+    double last_retransmittable_sent_at[QUICLY_NUM_EPOCHS] = {INFINITY, INFINITY, INFINITY, INFINITY};
 
     now = 0;
     num_packets_lost = 0;
@@ -149,8 +147,10 @@ static void test_slow_cert_verify(void)
     quicly_sentmap_commit(&loss.sentmap, 10, 0);
     ok(quicly_sentmap_prepare(&loss.sentmap, 2, now, QUICLY_EPOCH_1RTT) == 0);
     quicly_sentmap_commit(&loss.sentmap, 10, 0);
-    last_retransmittable_sent_at = now;
-    quicly_loss_update_alarm(&loss, now, last_retransmittable_sent_at, 1, 0, 1, 0, 1, 1);
+    last_retransmittable_sent_at[QUICLY_EPOCH_HANDSHAKE] = now;
+    last_retransmittable_sent_at[QUICLY_EPOCH_1RTT] = now;
+    quicly_loss_update_alarm(&loss, now, last_retransmittable_sent_at, (1u << QUICLY_EPOCH_HANDSHAKE) | (1u << QUICLY_EPOCH_1RTT),
+                             0, 0, 0, 1, 1);
 
     now += 10;
 
@@ -160,27 +160,14 @@ static void test_slow_cert_verify(void)
     ok(loss.loss_time == INT64_MAX);
     ok(num_packets_lost == 0);
 
-    /* PTO fires */
-    now = loss.alarm_at;
-    ok(quicly_loss_on_alarm(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 0, &min_packets_to_send,
-                            &restrict_sending, on_loss_detected) == 0);
-    ok(restrict_sending);
-    ok(min_packets_to_send == 2);
-    ok(num_packets_lost == 0);
+    /* Application Data alone must not arm PTO before confirmation. */
+    quicly_loss_update_alarm(&loss, now, last_retransmittable_sent_at, 1u << QUICLY_EPOCH_1RTT, 0, 0, 0, 0, 1);
+    ok(loss.alarm_at == INT64_MAX);
 
-    /* therefore send probes */
-    ok(quicly_sentmap_prepare(&loss.sentmap, 3, now, QUICLY_EPOCH_HANDSHAKE) == 0);
-    quicly_sentmap_commit(&loss.sentmap, 10, 0);
-    ok(quicly_sentmap_prepare(&loss.sentmap, 4, now, QUICLY_EPOCH_1RTT) == 0);
-    quicly_sentmap_commit(&loss.sentmap, 10, 0);
-
-    now += 10;
-
-    /* again receives an ack for the Handshake packet, but 1RTT packet remains unacknowledged */
-    acked(&loss, 3, QUICLY_EPOCH_HANDSHAKE);
-    ok(quicly_loss_detect_loss(&loss, now, quicly_spec_context.transport_params.max_ack_delay, 0, on_loss_detected) == 0);
-    ok(loss.loss_time == INT64_MAX);
-    ok(num_packets_lost == 0);
+    /* Once confirmed, the same outstanding packet arms an Application Data PTO including max_ack_delay. */
+    quicly_loss_update_alarm(&loss, now, last_retransmittable_sent_at, 1u << QUICLY_EPOCH_1RTT, 0, 1, 0, 0, 1);
+    ok(loss.alarm_at != INT64_MAX);
+    ok(loss.alarm_at > now);
 
     quicly_loss_dispose(&loss);
 }
@@ -228,26 +215,28 @@ static void test_late_ack_threshold_adjustment(void)
 static void test_overdue_alarm(void)
 {
     quicly_loss_t loss;
+    const double sent_at[QUICLY_NUM_EPOCHS] = {100, INFINITY, INFINITY, INFINITY};
     quicly_loss_init(&loss, &quicly_spec_context.egress[0].loss, 40, &quicly_spec_context.transport_params.max_ack_delay,
                      &quicly_spec_context.transport_params.ack_delay_exponent);
-    quicly_loss_update_alarm(&loss, 100, 100, 1, 1, 0, 1, 1, 1);
+    quicly_loss_update_alarm(&loss, 100, sent_at, 1, 1, 0, 1, 1, 1);
     int64_t deadline = loss.alarm_at;
     ok(deadline > 100);
 
     /* ACK processing and sends on other paths must not indefinitely defer PTO */
     for (int i = 0; i != 4; ++i) {
         int64_t at = deadline + i * 25;
-        quicly_loss_update_alarm(&loss, at, 100, 1, 1, 0, 1, 0, 1);
+        quicly_loss_update_alarm(&loss, at, sent_at, 1, 1, 0, 1, 0, 1);
         ok(loss.alarm_at <= at);
     }
-    quicly_loss_update_alarm(&loss, deadline + 100, 100, 1, 1, 0, 1, 1, 1);
+    quicly_loss_update_alarm(&loss, deadline + 100, sent_at, 1, 1, 0, 1, 1, 1);
     ok(loss.alarm_at > deadline + 100);
 
     /* same rule applies to time-threshold loss detection */
     loss.loss_time = deadline;
-    quicly_loss_update_alarm(&loss, deadline + 101, 100, 1, 1, 0, 1, 0, 1);
+    quicly_loss_update_alarm(&loss, deadline + 101, sent_at, 1, 1, 0, 1, 0, 1);
     ok(loss.alarm_at <= deadline + 101);
-    quicly_loss_update_alarm(&loss, deadline + 101, 100, 0, 0, 0, 1, 0, 1);
+    loss.loss_time = INT64_MAX;
+    quicly_loss_update_alarm(&loss, deadline + 101, sent_at, 0, 0, 0, 1, 0, 1);
     ok(loss.alarm_at == INT64_MAX);
     ok(loss.loss_time == INT64_MAX);
     quicly_loss_dispose(&loss);
@@ -394,6 +383,18 @@ static void test_rtt_sample_floor(void)
     ok(quicly_rtt_get_pto(&rtt, 0, 1) == (double)rtt.smoothed + 1);
 }
 
+/* Preserve the fractional timer scenarios while selecting the packet number space explicitly. */
+static void update_alarm_for_epoch(quicly_loss_t *loss, int64_t now, double sent_at, int has_outstanding,
+                                   int can_send_stream_data, int handshake_in_progress, uint64_t total_bytes_sent,
+                                   int is_after_send)
+{
+    double last_sent[QUICLY_NUM_EPOCHS] = {INFINITY, INFINITY, INFINITY, INFINITY};
+    size_t epoch = handshake_in_progress ? QUICLY_EPOCH_HANDSHAKE : QUICLY_EPOCH_1RTT;
+    last_sent[epoch] = sent_at;
+    quicly_loss_update_alarm(loss, now, last_sent, has_outstanding ? 1u << epoch : 0, can_send_stream_data, !handshake_in_progress,
+                             total_bytes_sent, is_after_send, 1);
+}
+
 static void test_submillisecond_timers(void)
 {
     quicly_loss_t loss;
@@ -410,7 +411,7 @@ static void test_submillisecond_timers(void)
                                 QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING);
     ok(loss.rtt.latest == 0.125f);
     ok(quicly_rtt_get_pto(&loss.rtt, 0, 1) == 1.125);
-    quicly_loss_update_alarm(&loss, millisec, sent_at, 1, 1, 0, 0, 1, 1);
+    update_alarm_for_epoch(&loss, millisec, sent_at, 1, 1, 0, 0, 1);
     ok(loss.alarm_at == millisec + 2);
 
     /* The loss delay is still at least 1ms, despite the smaller RTT. */
@@ -445,16 +446,16 @@ static void test_fractional_pto(void)
     };
     for (size_t i = 0; i != PTLS_ELEMENTSOF(tests); ++i) {
         loss.pto_count = tests[i].pto_count;
-        quicly_loss_update_alarm(&loss, millisec, millisec + 0.125, 1, 1, tests[i].handshake, 0, 1, 1);
+        update_alarm_for_epoch(&loss, millisec, millisec + 0.125, 1, 1, tests[i].handshake, 0, 1);
         ok(loss.alarm_at == millisec + tests[i].delay_at_125us);
-        quicly_loss_update_alarm(&loss, millisec, millisec + 0.75, 1, 1, tests[i].handshake, 0, 1, 1);
+        update_alarm_for_epoch(&loss, millisec, millisec + 0.75, 1, 1, tests[i].handshake, 0, 1);
         ok(loss.alarm_at == millisec + tests[i].delay_at_750us);
     }
 
     /* An overdue alarm is still clamped to now; no outstanding packets disables it. */
-    quicly_loss_update_alarm(&loss, millisec + 100, millisec + 0.75, 1, 1, 0, 0, 0, 1);
+    update_alarm_for_epoch(&loss, millisec + 100, millisec + 0.75, 1, 1, 0, 0, 0);
     ok(loss.alarm_at == millisec + 100);
-    quicly_loss_update_alarm(&loss, millisec + 100, millisec + 0.75, 0, 1, 0, 0, 0, 1);
+    update_alarm_for_epoch(&loss, millisec + 100, millisec + 0.75, 0, 1, 0, 0, 0);
     ok(loss.alarm_at == INT64_MAX);
 
     /* The variance floor does not round SRTT down. */
@@ -528,6 +529,30 @@ static void test_fractional_sentmap_timers(void)
     quicly_loss_dispose(&loss);
 }
 
+static void test_sentmap_retirement(void)
+{
+    quicly_loss_t loss;
+    quicly_loss_init(&loss, &quicly_spec_context.egress[0].loss, 20, &quicly_spec_context.transport_params.max_ack_delay,
+                     &quicly_spec_context.transport_params.ack_delay_exponent);
+    for (uint64_t pn = 0; pn != 40; ++pn) {
+        ok(quicly_sentmap_prepare(&loss.sentmap, pn, 10, pn == 0 ? QUICLY_EPOCH_HANDSHAKE : QUICLY_EPOCH_1RTT) == 0);
+        quicly_sentmap_commit(&loss.sentmap, 10, 0);
+    }
+    /* leave an earlier Handshake packet in flight while application packets expire */
+    quicly_sentmap_iter_t iter;
+    quicly_sentmap_init_iter(&loss.sentmap, &iter);
+    quicly_sentmap_skip(&iter);
+    for (size_t i = 1; i != 40; ++i)
+        ok(quicly_sentmap_update(&loss.sentmap, &iter, QUICLY_SENTMAP_EVENT_LOST) == 0);
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, 10000, 25, 0) == 0);
+    ok(loss.sentmap.num_packets == 31 && quicly_sentmap_get(&iter)->packet_number == 0);
+    quicly_sentmap_skip(&iter);
+    ok(quicly_sentmap_get(&iter)->packet_number == 10);
+    ok(quicly_loss_init_sentmap_iter(&loss, &iter, 10000, 25, 1) == 0);
+    ok(loss.sentmap.num_packets == 1 && quicly_sentmap_get(&iter)->cc_bytes_in_flight == 10);
+    quicly_loss_dispose(&loss);
+}
+
 void test_loss(void)
 {
     subtest("overdue-alarm", test_overdue_alarm);
@@ -542,4 +567,5 @@ void test_loss(void)
     subtest("slow-cert-verify", test_slow_cert_verify);
     subtest("late-ack-threshold-adjustment", test_late_ack_threshold_adjustment);
     subtest("rtt-floor", test_rtt_floor);
+    subtest("sentmap-retirement", test_sentmap_retirement);
 }

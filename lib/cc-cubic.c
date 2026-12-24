@@ -89,6 +89,11 @@ static void cubic_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t 
         quicly_cc_add_cwnd(&cc->cwnd, bytes);
         if (cc->cwnd_maximum < cc->cwnd)
             cc->cwnd_maximum = cc->cwnd;
+        if (cc->cwnd >= cc->ssthresh) {
+            cc->state.cubic.avoidance_start = now;
+            cc->state.cubic.w_est = cc->cwnd;
+            update_cubic_k(cc, cc->cwnd, max_udp_payload_size);
+        }
         return;
     }
 

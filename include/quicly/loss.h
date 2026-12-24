@@ -198,12 +198,9 @@ typedef enum quicly_loss_ack_received_kind_t {
 static void quicly_loss_init(quicly_loss_t *r, const quicly_loss_conf_t *conf, float initial_rtt, const uint16_t *max_ack_delay,
                              const uint8_t *ack_delay_exponent);
 static void quicly_loss_dispose(quicly_loss_t *r);
-/**
- * Updates the alarm. When `use_loss_time` is false, `loss_time` is not used for scheduling the alarm.
- */
-static void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_retransmittable_sent_at, int has_outstanding,
-                                     int can_send_stream_data, int handshake_is_in_progress, uint64_t total_bytes_sent,
-                                     int is_after_send, int use_loss_time);
+static void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, const double last_retransmittable_sent_at[QUICLY_NUM_EPOCHS],
+                                     unsigned outstanding_epochs, int can_send_stream_data, int handshake_confirmed,
+                                     uint64_t total_bytes_sent, int is_after_send, int use_loss_time);
 /**
  * called when an ACK is received
  */
@@ -339,18 +336,10 @@ inline void quicly_loss_dispose(quicly_loss_t *r)
     quicly_sentmap_dispose(&r->sentmap);
 }
 
-inline void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_retransmittable_sent_at, int has_outstanding,
-                                     int can_send_stream_data, int handshake_is_in_progress, uint64_t total_bytes_sent,
-                                     int is_after_send, int use_loss_time)
+inline void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, const double last_retransmittable_sent_at[QUICLY_NUM_EPOCHS],
+                                     unsigned outstanding_epochs, int can_send_stream_data, int handshake_confirmed,
+                                     uint64_t total_bytes_sent, int is_after_send, int use_loss_time)
 {
-    if (!has_outstanding) {
-        /* Do not set alarm if there's no data outstanding */
-        r->alarm_at = INT64_MAX;
-        r->loss_time = INT64_MAX;
-        return;
-    }
-    assert(last_retransmittable_sent_at != INFINITY);
-
 #define SET_ALARM(t)                                                                                                               \
     do {                                                                                                                           \
         int64_t _t = (t);                                                                                                          \
@@ -368,6 +357,14 @@ inline void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_
         return;
     }
 
+    /* Application Data PTOs are not armed until the handshake is confirmed. */
+    if (!handshake_confirmed)
+        outstanding_epochs &= ~(1u << QUICLY_EPOCH_1RTT);
+    if (outstanding_epochs == 0) {
+        r->alarm_at = INT64_MAX;
+        return;
+    }
+
     /* PTO alarm */
     double alarm_duration;
     assert(r->pto_count < 63);
@@ -382,7 +379,7 @@ inline void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_
      * FIXME: use of `can_send_stream_data` and `bytes_sent` is not entirely correct, it does not take things like MAX_ frames
      * and pending.flows into consideration.
      */
-    if (r->conf->num_speculative_ptos > 0 && r->pto_count <= 0 && !handshake_is_in_progress && !can_send_stream_data &&
+    if (r->conf->num_speculative_ptos > 0 && r->pto_count <= 0 && handshake_confirmed && !can_send_stream_data &&
         r->total_bytes_sent < total_bytes_sent) {
         /* New tail, defined as (i) sender is not in PTO recovery, (ii) there is no stream data to send, and
          * (iii) new application data was sent since the last tail. Move the pto_count back to kick off speculative probing. */
@@ -391,19 +388,28 @@ inline void quicly_loss_update_alarm(quicly_loss_t *r, int64_t now, double last_
             r->pto_count = -r->conf->num_speculative_ptos;
         r->total_bytes_sent = total_bytes_sent;
     }
-    if (r->pto_count < 0) {
-        /* Speculative probes sent under an RTT do not need to account for ack delay, since there is no expectation
-         * of an ack being received before the probe is sent. */
-        alarm_duration = quicly_rtt_get_pto(&r->rtt, 0, r->conf->min_pto);
-        alarm_duration = ldexp(alarm_duration, r->pto_count);
-        if (alarm_duration < r->conf->min_pto)
-            alarm_duration = r->conf->min_pto;
-    } else {
-        /* Ordinary PTO. */
-        alarm_duration = quicly_rtt_get_pto(&r->rtt, handshake_is_in_progress ? 0 : *r->max_ack_delay, r->conf->min_pto);
-        alarm_duration = ldexp(alarm_duration, r->pto_count);
+    int64_t alarm_at = INT64_MAX;
+    for (size_t epoch = 0; epoch != QUICLY_NUM_EPOCHS; ++epoch) {
+        if ((outstanding_epochs & (1u << epoch)) == 0)
+            continue;
+        assert(last_retransmittable_sent_at[epoch] != INFINITY);
+        if (r->pto_count < 0) {
+            /* Speculative probes sent under an RTT do not need to account for ack delay, since there is no expectation
+             * of an ack being received before the probe is sent. */
+            alarm_duration = quicly_rtt_get_pto(&r->rtt, 0, r->conf->min_pto);
+            alarm_duration = ldexp(alarm_duration, r->pto_count);
+            if (alarm_duration < r->conf->min_pto)
+                alarm_duration = r->conf->min_pto;
+        } else {
+            /* max_ack_delay is included only for the Application Data packet number space. */
+            alarm_duration = quicly_rtt_get_pto(&r->rtt, epoch == QUICLY_EPOCH_1RTT ? *r->max_ack_delay : 0, r->conf->min_pto);
+            alarm_duration = ldexp(alarm_duration, r->pto_count);
+        }
+        int64_t candidate = ceil(last_retransmittable_sent_at[epoch] + alarm_duration);
+        if (alarm_at > candidate)
+            alarm_at = candidate;
     }
-    SET_ALARM(ceil(last_retransmittable_sent_at + alarm_duration));
+    SET_ALARM(alarm_at);
 
 #undef SET_ALARM
 }

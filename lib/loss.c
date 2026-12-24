@@ -26,29 +26,22 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
                                              int is_closing)
 {
     quicly_sentmap_init_iter(&loss->sentmap, iter);
-
     double retire_before = now - quicly_loss_get_sentmap_expiration_time(loss, max_ack_delay);
 
-    /* Retire entries older than the time specified, unless the connection is alive and the number of packets in the sentmap is
-     * below 32 packets. This exception (the threshold of 32) exists to be capable of recognizing excessively late-ACKs when under
-     * heavy loss; in such case, 32 is more than enough, yet small enough that the memory footprint does not matter. */
+    /* retain 31 records on a live connection to recognize late ACKs even after heavy loss */
     const quicly_sent_packet_t *sent;
-    while ((sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
-        if (!is_closing && loss->sentmap.num_packets < 32)
-            break;
+    quicly_error_t ret;
+    while ((is_closing || loss->sentmap.num_packets >= 32) && (sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
         if (sent->cc_bytes_in_flight != 0) {
-            /* cannot retire packets with cc_bytes_in_flight, but we may find retirable ones later in the map */
+            /* later losses in a different packet number space can already be eligible for retirement */
             quicly_sentmap_skip(iter);
             continue;
         }
-        quicly_error_t ret;
         if ((ret = quicly_sentmap_update(&loss->sentmap, iter, QUICLY_SENTMAP_EVENT_EXPIRED)) != 0)
             return ret;
     }
 
-    /* rewind iter to the head of the sentmap, before returning it to the caller */
     quicly_sentmap_init_iter(&loss->sentmap, iter);
-
     return 0;
 }
 
@@ -66,7 +59,7 @@ quicly_error_t quicly_loss_detect_loss(quicly_loss_t *loss, int64_t now, uint32_
     const quicly_sent_packet_t *sent;
     quicly_error_t ret;
 
-    /* Share the deadline calculation between loss detection and timer scheduling to keep floating-point rounding consistent. */
+    /* share the deadline calculation between loss detection and timer scheduling to keep floating-point rounding consistent */
 #define LOSS_DEADLINE(sent) ((sent)->sent_at + delay_until_lost)
 #define CHECK_TIME_THRESHOLD(sent) (LOSS_DEADLINE(sent) <= now)
 #define CHECK_PACKET_THRESHOLD(sent)                                                                                               \
@@ -103,8 +96,7 @@ quicly_error_t quicly_loss_detect_loss(quicly_loss_t *loss, int64_t now, uint32_
 #undef CHECK_PACKET_THRESHOLD
 
     if (!is_1rtt_only) {
-        if ((ret = quicly_loss_init_sentmap_iter(loss, &iter, now, max_ack_delay, 0)) != 0)
-            return ret;
+        quicly_sentmap_init_iter(&loss->sentmap, &iter);
         sent = quicly_sentmap_get(&iter);
     }
 

@@ -1967,6 +1967,25 @@ static void test_prague_ecn_disabled(void)
     ok(cc.cwnd == (uint32_t)(before * (QUICLY_USE_ABE ? QUICLY_BETA_ECN : QUICLY_BETA_LOSS)));
 }
 
+static void test_switch_all_types(void)
+{
+    quicly_cc_conf_t conf = {.initcwnd_packets = 10};
+    for (quicly_cc_type_t **from = quicly_cc_all_types; *from != NULL; ++from) {
+        for (quicly_cc_type_t **to = quicly_cc_all_types; *to != NULL; ++to) {
+            for (int in_ca = 0; in_ca != 2; ++in_ca) {
+                quicly_cc_t cc;
+                (*from)->cc_init->cb((*from)->cc_init, &cc, &conf, 1200, 0);
+                if (in_ca) {
+                    cc.cwnd_exiting_slow_start = cc.cwnd_initial;
+                    cc.cwnd = cc.ssthresh = cc.cwnd_initial / 2;
+                }
+                ok((*to)->cc_switch(&cc));
+                ok(cc.type == *to && cc.conf == &conf);
+            }
+        }
+    }
+}
+
 void test_cc(void)
 {
     subtest("prague-estimator", test_prague_estimator);
@@ -2004,4 +2023,5 @@ void test_cc(void)
     subtest("pico-undo-jumpstart-loss", test_pico_undo_jumpstart_loss);
     subtest("pico-ecn", test_pico_ecn);
     subtest("pico-ecn-rapid-start", test_pico_ecn_rapid_start);
+    subtest("switch-all-types", test_switch_all_types);
 }

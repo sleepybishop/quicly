@@ -355,7 +355,8 @@ static void cubic_on_acked(struct st_quicly_cc_cubic_t *state, uint32_t *cwnd, u
 
     if (w_cubic < w_est) {
         /* RFC 9438, Section 4.3; Reno-Friendly Region. */
-        *cwnd = w_est;
+        if (*cwnd < w_est)
+            *cwnd = w_est;
     } else {
         /* RFC 9438, Sections 4.4 and 4.5; Concave and Convex Regions, but the amount added to CWND is  `(target - cwnd) / cwnd`
          * per MTU acked rather than per ACK (see https://mailarchive.ietf.org/arch/msg/ccwg/ZTYECT1NQijwwxq2sDLE0scbQAg/).
@@ -695,6 +696,7 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
 
     /* Cubic: unlike other policies, congestion avoidance cannot be driven by bytes_to_mtu_increase. */
     if (cc->type == &quicly_cc_type_cubic && cc->cwnd >= cc->ssthresh) {
+    CubicCA:;
         struct st_quicly_cc_cubic_t *state = &cc->state.pico.cubic;
         if (state->w_est == 0) {
             if (quicly_cc_rapid_start_is_active(&cc->rapid_start)) {
@@ -756,6 +758,11 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
     while (bytes_available >= cc->state.pico.bytes_to_mtu_increase) {
         bytes_available -= cc->state.pico.bytes_to_mtu_increase;
         quicly_cc_add_cwnd(&cc->cwnd, max_udp_payload_size);
+        if (cc->type == &quicly_cc_type_cubic && cc->cwnd >= cc->ssthresh) {
+            cc->state.pico.bytes_to_mtu_increase = 0;
+            bytes = bytes_available;
+            goto CubicCA;
+        }
         cc->state.pico.bytes_to_mtu_increase = calc_bytes_per_mtu_increase(cc, loss, max_udp_payload_size);
     }
     cc->state.pico.bytes_to_mtu_increase -= bytes_available;
