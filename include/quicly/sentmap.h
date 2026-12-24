@@ -61,9 +61,19 @@ typedef struct st_quicly_sent_packet_t {
      */
     uint8_t promoted_path : 1;
     /**
+     * if the packet is a DPLPMTUD probe; retained until the sentmap entry is discarded so that later resets of the PMTUD search do
+     * not cause probe loss to be reported as congestion
+     */
+    uint8_t is_pmtud_probe : 1;
+    /**
      * number of bytes in-flight for the packet, from the context of CC (becomes zero when deemed lost, but not when PTO fires)
      */
     uint16_t cc_bytes_in_flight;
+    /**
+     * udp payload size for pmtu confirmation and black-hole detection. set on the last ack-eliciting packet in each datagram
+     * only, so that loss of coalesced packets counts as a single lost datagram.
+     */
+    uint16_t pmtud_datagram_size;
 } quicly_sent_packet_t;
 
 typedef enum en_quicly_sentmap_event_t {
@@ -103,8 +113,7 @@ struct st_quicly_sent_ack_additional_t {
 
 /**
  * Describes what is inside a packet or frame being sent. Within the sentmap, each packet-level entry (identified by .acked ==
- * quicly_sentmap__type_packet) is followed by a number of frame-level entries. Size of `quicly_sent_t` is kept as 256 bits (64-bit
- * * 4).
+ * quicly_sentmap__type_packet) is followed by a number of frame-level entries. PMTUD metadata requires up to five 64-bit words per entry.
  */
 struct st_quicly_sent_t {
     quicly_sent_acked_cb acked;
@@ -297,7 +306,7 @@ quicly_error_t quicly_sentmap__type_packet(quicly_sentmap_t *map, const quicly_s
 
 inline void quicly_sentmap_init(quicly_sentmap_t *map)
 {
-    PTLS_BUILD_ASSERT(sizeof(struct st_quicly_sent_t) <= 32);
+    PTLS_BUILD_ASSERT(sizeof(struct st_quicly_sent_t) <= 40);
     *map = (quicly_sentmap_t){NULL};
 }
 

@@ -3937,6 +3937,725 @@ static void test_lossy_isolated(void)
 
 #include "multipath.h"
 
+static void test_egress_udp_ceiling(void)
+{
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.initial_egress_max_udp_payload_size = 1400;
+    ok(quicly_set_max_udp_payload_size(NULL, 1200) == -1);
+    for (int enable_pmtud = 0; enable_pmtud != 2; ++enable_pmtud) {
+        quic_ctx.egress[0].enable_pmtud = enable_pmtud;
+        quic_ctx.egress[0].max_udp_payload_size = 1300;
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        quicly_path_space_t *ps = client->path_spaces[0];
+        ok(ps->recovery->max_udp_payload_size == 1300);
+        ok(ps->recovery->cc.cwnd_initial == quicly_cc_calc_initial_cwnd(quic_ctx.egress[0].cc.initcwnd_packets, 1300));
+        ok(server->path_spaces[0]->recovery->max_udp_payload_size == 1300);
+        ok(ps->recovery->pmtud.upper_bound == 1300);
+        ok(quicly_set_max_udp_payload_size(client, 1199) == -1);
+        ok(ps->recovery->max_udp_payload_size == 1300);
+
+        ok(quicly_set_max_udp_payload_size(client, 1200) == 0);
+        ok(ps->recovery->max_udp_payload_size == 1200);
+        ok(ps->recovery->pmtud.current_mtu == 1200);
+        ok(ps->recovery->pmtud.lower_bound == 1200);
+        ok(ps->recovery->pmtud.upper_bound == 1200);
+        ok(quicly_set_max_udp_payload_size(client, 1400) == 0);
+        ok(ps->recovery->pmtud.upper_bound == 1300); /* the context ceiling still applies */
+        ok(ps->recovery->max_udp_payload_size == 1200); /* raising a ceiling does not validate a larger MTU */
+        ok(quicly_set_max_udp_payload_size(client, 0) == 0);
+        ok(ps->recovery->pmtud.upper_bound == 1300);
+
+        uint64_t saved_peer_limit = client->super.remote.transport_params.max_udp_payload_size;
+        client->super.remote.transport_params.max_udp_payload_size = 1250;
+        ok(quicly_set_max_udp_payload_size(client, 1400) == 0);
+        ok(ps->recovery->pmtud.upper_bound == 1250); /* the peer ceiling still applies */
+        client->super.remote.transport_params.max_udp_payload_size = saved_peer_limit;
+        quicly_free(client);
+        quicly_free(server);
+    }
+
+    quic_ctx.egress[0].max_udp_payload_size = 1199;
+    quicly_conn_t *client = NULL;
+    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0),
+                      NULL, NULL, NULL) != 0);
+    ok(client == NULL);
+    quic_ctx = saved_ctx;
+}
+
+static void test_multipath_pmtud(void)
+{
+    uint64_t orig_initial_max_path_id = quic_ctx.transport_params.initial_max_path_id;
+    quic_ctx.transport_params.initial_max_path_id = 4; /* enable multipath negotiation */
+
+    uint8_t orig_enable_pmtud = quic_ctx.egress[0].enable_pmtud;
+    quic_ctx.egress[0].enable_pmtud = 1; /* enable DPLPMTUD */
+
+    /* Set up cid_encryptor for the test context */
+    quicly_cid_encryptor_t *orig_cid_encryptor = quic_ctx.cid_encryptor;
+    char cid_key[] = "0123456789abcdef";
+    quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+                                                              ptls_iovec_init(cid_key, strlen(cid_key)));
+    ok(quic_ctx.cid_encryptor != NULL);
+
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+
+    /* Initialize path 0 addresses to fake_address to avoid family 0 asserts */
+    get_path(client, 0)->address.local = fake_address;
+    get_path(client, 0)->address.remote = fake_address;
+    get_path(server, 0)->address.local = fake_address;
+    get_path(server, 0)->address.remote = fake_address;
+
+    /* Verify PMTUD structure on client path 0 is initialized */
+    quicly_path_space_t *ps = client->path_spaces[0];
+    ok(ps != NULL);
+    ok(ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCHING);
+    ok(ps->recovery->pmtud.lower_bound == 1376);
+    ok(ps->recovery->pmtud.upper_bound == 1472);
+
+    { /* PMTUD-disabled connections retain an explicitly configured datagram size above the probing ceiling. */
+        quicly_pmtud_t saved_pmtud = ps->recovery->pmtud;
+        uint16_t saved_max_udp_payload_size = ps->recovery->max_udp_payload_size;
+        uint64_t saved_peer_max_udp_payload_size = client->super.remote.transport_params.max_udp_payload_size;
+        quic_ctx.egress[0].enable_pmtud = 0;
+        client->super.remote.transport_params.max_udp_payload_size = 9000;
+        ps->recovery->pmtud.current_mtu = 9000;
+        ps->recovery->pmtud.lower_bound = 9000;
+        ps->recovery->max_udp_payload_size = 9000;
+        quicly_pmtud_on_remote_transport_params(client);
+        ok(ps->recovery->pmtud.current_mtu == 9000);
+        ok(ps->recovery->max_udp_payload_size == 9000);
+        quic_ctx.egress[0].enable_pmtud = 1;
+        client->super.remote.transport_params.max_udp_payload_size = saved_peer_max_udp_payload_size;
+        ps->recovery->pmtud = saved_pmtud;
+        ps->recovery->max_udp_payload_size = saved_max_udp_payload_size;
+    }
+
+    { /* Raising the server's path-specific maximum also raises the PMTUD base, preventing a smaller probe from reducing it. */
+        quicly_pmtud_t saved_pmtud = ps->recovery->pmtud;
+        uint16_t saved_max_udp_payload_size = ps->recovery->max_udp_payload_size;
+        ps->recovery->pmtud.current_mtu = 1280;
+        ps->recovery->pmtud.lower_bound = 1280;
+        ps->recovery->max_udp_payload_size = 1450;
+        pmtud_raise_base_to_current_max(ps);
+        ok(ps->recovery->pmtud.current_mtu == 1450);
+        ok(ps->recovery->pmtud.lower_bound == 1450);
+        ps->recovery->max_udp_payload_size = 9000;
+        pmtud_raise_base_to_current_max(ps);
+        ok(ps->recovery->max_udp_payload_size == ps->recovery->pmtud.upper_bound);
+        ok(ps->recovery->pmtud.current_mtu == ps->recovery->pmtud.upper_bound);
+        ps->recovery->pmtud = saved_pmtud;
+        ps->recovery->max_udp_payload_size = saved_max_udp_payload_size;
+    }
+
+    { /* A peer limit below the configured initial size must not invert the search interval. */
+        uint16_t original_peer_max = client->super.remote.transport_params.max_udp_payload_size;
+        client->super.remote.transport_params.max_udp_payload_size = 1200;
+        ps->recovery->pmtud.current_mtu = 1376;
+        ps->recovery->pmtud.lower_bound = 1376;
+        ps->recovery->max_udp_payload_size = 1376;
+        quicly_pmtud_on_remote_transport_params(client);
+        ok(ps->recovery->pmtud.current_mtu == 1200);
+        ok(ps->recovery->pmtud.lower_bound == 1200);
+        ok(ps->recovery->pmtud.upper_bound == 1200);
+        ok(ps->recovery->max_udp_payload_size == 1200);
+        client->super.remote.transport_params.max_udp_payload_size = original_peer_max;
+        reset_pmtud_search(client, ps, 1376, 0);
+    }
+
+    /* Exchange packets until handshake is completed and connections are idle */
+    exchange_until_idle(client, server);
+
+    { /* Congestion-blocked probes rearm their timer rather than leaving an immediate timeout that spins the event loop. */
+        quicly_send_context_t s;
+        struct iovec datagram;
+        uint8_t buf[quic_ctx.transport_params.max_udp_payload_size];
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        test_setup_send_context(client, &s, &datagram, buf, sizeof(buf));
+        s.send_window = 0;
+        ok(send_pmtud_probe(client, &s) == 0);
+        ok(s.num_datagrams == 0);
+        ok(ps->recovery->pmtud.next_search_at == quic_now + 1000);
+        unlock_now(client);
+    }
+
+    { /* A due probe takes priority over continuously backlogged stream data. */
+        quicly_stream_t *stream;
+        ok(quicly_open_stream(client, &stream, 0) == 0);
+        quicly_streambuf_egress_write(stream, "backlogged PMTUD data", 21);
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        ok(transmit(client, server) == 1);
+        ok(ps->recovery->pmtud.probe_pn != UINT64_MAX);
+        exchange_until_idle(server, client);
+    }
+
+    { /* A due PMTUD timer must not wake the sender for a path that cannot carry the probe. */
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        ok(quicly_get_first_timeout(client) <= quic_now);
+        get_path(client, 0)->probe_only = 1;
+        ok(quicly_get_first_timeout(client) > quic_now);
+        get_path(client, 0)->probe_only = 0;
+
+        quicly_path_space_t *server_ps = server->path_spaces[0];
+        reset_pmtud_search(server, server_ps, 1376, quic_now);
+        server->super.remote.address_validation.validated = 0;
+        get_path(server, 0)->bytes_received = 0;
+        get_path(server, 0)->bytes_sent = 0;
+        ok(quicly_get_first_timeout(server) > quic_now);
+        server->super.remote.address_validation.validated = 1;
+    }
+
+    { /* Retrying the same candidate preserves its accumulated loss count until it is acknowledged or rejected. */
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        ps->recovery->pmtud.lost_probes = 2;
+        ok(transmit(client, server) != 0);
+        ok(ps->recovery->pmtud.probe_pn != UINT64_MAX);
+        ok(ps->recovery->pmtud.lost_probes == 2);
+        exchange_until_idle(server, client);
+        ok(ps->recovery->pmtud.lost_probes == 0);
+    }
+
+    { /* PMTUD probe losses update search state without reducing the congestion window. */
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        lock_now(client, 0);
+        ps->recovery->pmtud.probe_size = 1460;
+        uint32_t cwnd = ps->recovery->cc.cwnd;
+        for (size_t i = 0; i != 3; ++i) {
+            quicly_sent_packet_t lost = {
+                .packet_number = ps->recovery->packet_number + 100 + i,
+                .ack_epoch = QUICLY_EPOCH_1RTT,
+                .ack_eliciting = 1,
+                .is_pmtud_probe = 1,
+                .cc_bytes_in_flight = 1460,
+            };
+            ps->recovery->pmtud.probe_pn = lost.packet_number;
+            on_loss_detected(&ps->recovery->loss, &lost, 1);
+            ok(ps->recovery->cc.cwnd == cwnd);
+            if (i != 2) {
+                ok(ps->recovery->pmtud.lost_probes == i + 1);
+                ok(ps->recovery->pmtud.upper_bound == 1472);
+            }
+        }
+        ok(ps->recovery->pmtud.lost_probes == 3);
+        ok(ps->recovery->pmtud.upper_bound == 1459);
+        ok(ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE);
+        ok(ps->recovery->pmtud.next_search_at == quic_now + 600 * 1000);
+        unlock_now(client);
+        quicly_send_context_t s;
+        struct iovec datagram;
+        uint8_t buf[1500];
+        test_setup_send_context(client, &s, &datagram, buf, sizeof(buf));
+        ok(send_pmtud_probe(client, &s) == 0);
+        ok(s.num_datagrams == 0);
+        unlock_now(client);
+        reset_pmtud_search(client, ps, 1376, quic_now);
+    }
+
+    { /* Resetting PMTUD while a probe is outstanding must not turn later probe loss into congestion loss. */
+        quicly_sent_packet_t lost = {
+            .packet_number = ps->recovery->packet_number + 200,
+            .ack_epoch = QUICLY_EPOCH_1RTT,
+            .ack_eliciting = 1,
+            .is_pmtud_probe = 1,
+            .cc_bytes_in_flight = 1460,
+        };
+        ps->recovery->pmtud.probe_pn = lost.packet_number;
+        reset_pmtud_search(client, ps, 1200, quic_now + 5000);
+        uint32_t cwnd = ps->recovery->cc.cwnd;
+        uint32_t num_loss_episodes = ps->recovery->cc.num_loss_episodes;
+        on_loss_detected(&ps->recovery->loss, &lost, 1);
+        ok(ps->recovery->cc.cwnd == cwnd);
+        ok(ps->recovery->cc.num_loss_episodes == num_loss_episodes);
+        ok(ps->recovery->pmtud.lost_probes == 0);
+        reset_pmtud_search(client, ps, 1376, quic_now);
+    }
+
+    { /* only in-flight non-probe packets above the 1200-byte base up to the current PLPMTU are black-hole evidence */
+        quicly_loss_t loss = {0};
+        quicly_sentmap_init(&loss.sentmap);
+        ok(quicly_sentmap_prepare(&loss.sentmap, 1, quic_now, QUICLY_EPOCH_1RTT) == 0);
+        loss.sentmap._pending_packet->data.packet.is_pmtud_probe = 1;
+        loss.sentmap._pending_packet->data.packet.pmtud_datagram_size = 1460;
+        quicly_sentmap_commit(&loss.sentmap, 1460, 0);
+        ok(!has_plpmtu_sized_inflight_packets(&loss, 1376));
+        ok(quicly_sentmap_prepare(&loss.sentmap, 2, quic_now, QUICLY_EPOCH_1RTT) == 0);
+        loss.sentmap._pending_packet->data.packet.pmtud_datagram_size = 1200;
+        quicly_sentmap_commit(&loss.sentmap, 1200, 0);
+        ok(!has_plpmtu_sized_inflight_packets(&loss, 1376));
+        ok(quicly_sentmap_prepare(&loss.sentmap, 3, quic_now, QUICLY_EPOCH_1RTT) == 0);
+        loss.sentmap._pending_packet->data.packet.pmtud_datagram_size = 1460;
+        quicly_sentmap_commit(&loss.sentmap, 1460, 0);
+        ok(!has_plpmtu_sized_inflight_packets(&loss, 1376));
+        ok(quicly_sentmap_prepare(&loss.sentmap, 4, quic_now, QUICLY_EPOCH_1RTT) == 0);
+        loss.sentmap._pending_packet->data.packet.pmtud_datagram_size = 1300;
+        quicly_sentmap_commit(&loss.sentmap, 1300, 0);
+        ok(has_plpmtu_sized_inflight_packets(&loss, 1376));
+        quicly_sentmap_dispose(&loss.sentmap);
+    }
+
+    { /* standalone PATH_RESPONSE on a validated path is padded to 1200 bytes */
+        reset_pmtud_search(client, ps, 1376, quic_now + 10000);
+        ok(get_path(client, 0)->path_challenge.send_at == INT64_MAX);
+        memcpy(get_path(client, 0)->path_response.data, "01234567", QUICLY_PATH_CHALLENGE_DATA_LEN);
+        get_path(client, 0)->path_response.send_ = 1;
+        client->egress.send_probe_at = 0;
+        quicly_address_t destaddr, srcaddr;
+        struct iovec datagrams[4];
+        uint8_t datagramsbuf[8000];
+        size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf)) == 0);
+        ok(num_datagrams == 1);
+        ok(datagrams[0].iov_len == QUICLY_MIN_CLIENT_INITIAL_SIZE);
+        quicly_decoded_packet_t decoded[2];
+        size_t num_packets = decode_packets(decoded, datagrams, num_datagrams);
+        for (size_t i = 0; i != num_packets; ++i)
+            ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + i) == 0);
+        exchange_until_idle(server, client);
+    }
+
+    { /* due PMTUD probe does not hijack PTO retransmission */
+        reset_pmtud_search(client, ps, 1376, quic_now + 10000);
+        quicly_stream_t *pto_stream;
+        ok(quicly_open_stream(client, &pto_stream, 0) == 0);
+        quicly_streambuf_egress_write(pto_stream, "pto-data", 8);
+        quicly_address_t destaddr, srcaddr;
+        struct iovec datagrams[4];
+        uint8_t datagramsbuf[8000];
+        size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf)) == 0);
+        ok(num_datagrams == 1);
+        ok(ps->recovery->loss.alarm_at != INT64_MAX);
+        quic_now = ps->recovery->loss.alarm_at;
+        ps->recovery->pmtud.next_search_at = quic_now;
+        num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf)) == 0);
+        ok(num_datagrams >= 1);
+        ok(ps->recovery->pmtud.probe_pn == UINT64_MAX);
+        quicly_decoded_packet_t decoded[4];
+        size_t num_packets = decode_packets(decoded, datagrams, num_datagrams);
+        for (size_t i = 0; i != num_packets; ++i)
+            ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + i) == 0);
+        exchange_until_idle(client, server);
+    }
+
+    { /* late ACK of a reordered PMTUD probe confirms the MTU without restoring cwnd */
+        reset_pmtud_search(client, ps, 1376, quic_now);
+        quicly_address_t destaddr, srcaddr;
+        struct iovec probe_dgram[1], data_dgrams[8];
+        uint8_t probe_buf[2000], data_buf[16000];
+        size_t num_probe = 1;
+        ok(quicly_send(client, &destaddr, &srcaddr, probe_dgram, &num_probe, probe_buf, sizeof(probe_buf)) == 0);
+        ok(num_probe == 1);
+        uint16_t expected_probe_size = ps->recovery->pmtud.probe_size;
+        ok(ps->recovery->pmtud.probe_pn != UINT64_MAX);
+
+        /* send 4 stream packets; drop the first so cwnd is reduced, deliver the rest so both probe and first data packet are lost
+         */
+        for (size_t i = 0; i != 4; ++i) {
+            quicly_stream_t *s;
+            ok(quicly_open_stream(client, &s, 0) == 0);
+            quicly_streambuf_egress_write(s, "reorder", 7);
+            size_t cnt = 1;
+            ok(quicly_send(client, &destaddr, &srcaddr, data_dgrams + i, &cnt, data_buf + i * 2000, 2000) == 0);
+            ok(cnt == 1);
+            if (i != 0) {
+                quicly_decoded_packet_t decoded[2];
+                size_t num_packets = decode_packets(decoded, data_dgrams + i, 1);
+                for (size_t j = 0; j != num_packets; ++j)
+                    ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + j) == 0);
+            }
+        }
+        quic_now += 50;
+        transmit(server, client);
+        ok(ps->recovery->pmtud.lost_probes == 1);
+        uint32_t reduced_cwnd = ps->recovery->cc.cwnd;
+
+        /* now deliver the delayed probe and transmit the server's ACK */
+        {
+            quicly_decoded_packet_t decoded[2];
+            size_t num_packets = decode_packets(decoded, probe_dgram, 1);
+            for (size_t j = 0; j != num_packets; ++j)
+                ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + j) == 0);
+        }
+        quic_now += 10;
+        transmit(server, client);
+        ok(ps->recovery->pmtud.current_mtu == expected_probe_size);
+        ok(ps->recovery->max_udp_payload_size == expected_probe_size);
+        ok(ps->recovery->pmtud.lost_probes == 0);
+        ok(ps->recovery->cc.cwnd == reduced_cwnd);
+
+        /* deliver the dropped stream packet and settle */
+        {
+            quicly_decoded_packet_t decoded[2];
+            size_t num_packets = decode_packets(decoded, data_dgrams, 1);
+            for (size_t j = 0; j != num_packets; ++j)
+                ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + j) == 0);
+        }
+        exchange_until_idle(client, server);
+        reset_pmtud_search(client, ps, 1376, quic_now);
+    }
+
+    /* Loop to advance time and drive search to completion */
+    size_t loop_count = 0;
+    while (ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCHING && loop_count < 10) {
+        quic_now += 1000;
+        exchange_until_idle(client, server);
+        loop_count++;
+    }
+
+    /* Verify search completed successfully at max MTU 1466 */
+    ok(ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE);
+    ok(ps->recovery->pmtud.lower_bound == 1466);
+    ok(ps->recovery->max_udp_payload_size == 1466);
+
+    { /* Expiry of the PMTU raise timer reopens the search interval. */
+        ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+        ps->recovery->pmtud.current_mtu = 1400;
+        ps->recovery->pmtud.lower_bound = 1400;
+        ps->recovery->pmtud.upper_bound = 1400;
+        ps->recovery->max_udp_payload_size = 1400;
+        ps->recovery->pmtud.next_search_at = quic_now;
+        exchange_until_idle(client, server);
+        ok(ps->recovery->pmtud.current_mtu > 1400);
+        ok(ps->recovery->pmtud.lower_bound == ps->recovery->pmtud.current_mtu);
+    }
+
+    { /* Validate a fresh path at 1200 bytes, then ensure its due PMTUD probe wins over backlogged traffic on path zero. */
+        struct sockaddr_in remote_addr = {0}, local_addr = {0};
+        remote_addr.sin_family = AF_INET;
+        remote_addr.sin_port = htons(31000);
+        remote_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_port = htons(32000);
+        local_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        quicly_stream_t *validation_backlog;
+        ok(quicly_open_stream(client, &validation_backlog, 0) == 0);
+        quicly_streambuf_egress_write(validation_backlog, "must not join validation probe", 30);
+        ok(quicly_open_path(client, (struct sockaddr *)&remote_addr, (struct sockaddr *)&local_addr) == 0);
+        ok(client->path_spaces[1]->recovery->pmtud.current_mtu == 1200);
+        ok(client->path_spaces[1]->recovery->max_udp_payload_size == 1200);
+
+        quicly_address_t destaddr, srcaddr;
+        struct iovec datagrams[8];
+        uint8_t datagramsbuf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+        size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf)) == 0);
+        ok(num_datagrams == 1);
+        ok(datagrams[0].iov_len == 1200);
+        quicly_decoded_packet_t decoded[2];
+        size_t num_packets = decode_packets(decoded, datagrams, num_datagrams);
+        for (size_t i = 0; i != num_packets; ++i)
+            ok(quicly_receive(server, &destaddr.sa, &srcaddr.sa, decoded + i) == 0);
+
+        for (size_t i = 0; i != 20 && get_path(client, 1)->path_challenge.send_at != INT64_MAX; ++i) {
+            transmit_multipath(server, client);
+            transmit_multipath(client, server);
+        }
+        ok(get_path(client, 1)->path_challenge.send_at == INT64_MAX);
+
+        /* settle RFC 10069 CID and path-credit maintenance before testing probe priority over application data */
+        for (size_t i = 0; i != 20; ++i)
+            multipath_round(client, server, -1, -1);
+        quicly_path_space_t *secondary_ps = client->path_spaces[1];
+        ps->recovery->pmtud.next_search_at = quic_now + 10000;
+        reset_pmtud_search(client, secondary_ps, 1200, quic_now);
+        quicly_stream_t *stream;
+        ok(quicly_open_stream(client, &stream, 0) == 0);
+        quicly_streambuf_egress_write(stream, "secondary path PMTUD", 20);
+        ok(transmit_multipath(client, server) == 1);
+        ok(secondary_ps->recovery->pmtud.probe_pn != UINT64_MAX);
+
+        /* lowering a connection ceiling clamps every path and invalidates outstanding oversized probes */
+        ok(quicly_set_max_udp_payload_size(client, 1200) == 0);
+        for (size_t i = 0; i != PTLS_ELEMENTSOF(client->path_spaces); ++i) {
+            quicly_path_space_t *capped = client->path_spaces[i];
+            if (capped == NULL || capped->recovery == NULL)
+                continue;
+            ok(capped->recovery->max_udp_payload_size <= 1200);
+            ok(capped->recovery->pmtud.current_mtu <= 1200);
+            ok(capped->recovery->pmtud.lower_bound <= 1200);
+            ok(capped->recovery->pmtud.upper_bound == 1200);
+            ok(capped->recovery->pmtud.probe_pn == UINT64_MAX);
+        }
+        /* deliver the ACK for the larger probe sent above; it must not raise the MTU */
+        quic_now += 100;
+        transmit_multipath(server, client);
+        ok(secondary_ps->recovery->max_udp_payload_size == 1200);
+        ok(secondary_ps->recovery->pmtud.current_mtu == 1200);
+        ok(quicly_set_max_udp_payload_size(client, 0) == 0);
+        ok(secondary_ps->recovery->pmtud.upper_bound == pmtud_max_allowed(client));
+
+        /* a deferred PMTUD probe on a secondary path must not bypass path_scheduler to send stream data */
+        ps->recovery->pmtud.next_search_at = secondary_ps->recovery->pmtud.next_search_at = quic_now + 10000;
+        while (transmit_multipath(client, server) || transmit_multipath(server, client))
+            ;
+        ps->recovery->loss.rtt.latest = 10;
+        ps->recovery->loss.rtt.smoothed = 10.f;
+        secondary_ps->recovery->loss.rtt.latest = 500;
+        secondary_ps->recovery->loss.rtt.smoothed = 500.f;
+        ps->recovery->pmtud.next_search_at = quic_now + 10000;
+        reset_pmtud_search(client, secondary_ps, 1200, quic_now);
+        uint32_t saved_cwnd = secondary_ps->recovery->cc.cwnd;
+        secondary_ps->recovery->cc.cwnd = 1200; /* enough for 1200-byte stream packet, smaller than PMTUD candidate */
+        quicly_streambuf_egress_write(stream, "prefer-path-0", 13);
+        num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf)) == 0);
+        ok(num_datagrams == 1);
+        ok(destaddr.sin.sin_port == fake_address.sin.sin_port);
+        ok(secondary_ps->recovery->pmtud.probe_pn == UINT64_MAX);
+        secondary_ps->recovery->cc.cwnd = saved_cwnd;
+
+        /* send_path_maintenance must not emit a PMTUD probe when a due probe coincides with maintenance */
+        quicly_send_context_t maint_s;
+        struct iovec maint_dgram;
+        uint8_t maint_buf[1500];
+        reset_pmtud_search(client, secondary_ps, 1200, quic_now);
+        secondary_ps->recovery->pn_space->unacked_count = 1;
+        secondary_ps->recovery->pn_space->send_ack_at = quic_now;
+        quicly_ranges_add(&secondary_ps->recovery->pn_space->ack_queue, 0, 1);
+        test_setup_send_context(client, &maint_s, &maint_dgram, maint_buf, sizeof(maint_buf));
+        ok(send_path_maintenance(client, &maint_s) == 0);
+        ok(maint_s.num_datagrams == 1);
+        ok(maint_dgram.iov_len < 1200);
+        ok(secondary_ps->recovery->pmtud.probe_pn == UINT64_MAX);
+        unlock_now(client);
+    }
+
+    quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+    quic_ctx.cid_encryptor = orig_cid_encryptor;
+    quic_ctx.transport_params.initial_max_path_id = orig_initial_max_path_id;
+    quic_ctx.egress[0].enable_pmtud = orig_enable_pmtud;
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+/* Deliver only datagrams supported by the simulated path. Return the number dropped by the MTU filter. */
+static size_t transmit_with_mtu(quicly_conn_t *src, quicly_conn_t *dst, size_t mtu)
+{
+    quicly_address_t destaddr, srcaddr;
+    struct iovec datagrams[32];
+    uint8_t buf[65536];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams), dropped = 0;
+    ok(quicly_send(src, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    for (size_t i = 0; i != num_datagrams; ++i) {
+        if (datagrams[i].iov_len > mtu) {
+            ++dropped;
+            continue;
+        }
+        quicly_decoded_packet_t decoded[4];
+        size_t num_packets = decode_packets(decoded, datagrams + i, 1);
+        for (size_t j = 0; j != num_packets; ++j) {
+            quicly_error_t ret = quicly_receive(dst, NULL, &fake_address.sa, decoded + j);
+            ok(ret == 0 || ret == QUICLY_ERROR_PACKET_IGNORED);
+        }
+    }
+    return dropped;
+}
+
+static void test_pmtud_handshake_blackhole(void)
+{
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1280;
+    /* As in the lossy tests, avoid an artificial handshake timeout when instantaneous delivery shrinks the RTT estimate. */
+    quic_ctx.handshake_timeout_rtt_multiplier = UINT32_MAX;
+    quicly_conn_t *client, *server;
+    quicly_address_t destaddr, srcaddr;
+    struct iovec datagrams[8];
+    uint8_t buf[16000];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+    quicly_decoded_packet_t decoded[4];
+    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    ok(num_datagrams == 1);
+    ok(decode_packets(decoded, datagrams, num_datagrams) == 1);
+    ok(quicly_accept(&server, &quic_ctx, NULL, &fake_address.sa, decoded, NULL, new_master_id(), NULL, NULL) == 0);
+
+    /* The forward path carries the client's Initial, but the return path supports only 1200 bytes. */
+    ok(transmit_with_mtu(server, client, 1200) != 0);
+    quicly_path_space_t *ps = server->path_spaces[0];
+    ok(has_plpmtu_sized_inflight_packets(&ps->recovery->loss, 1280));
+    quicly_sentmap_iter_t iter;
+    quicly_sentmap_init_iter(&ps->recovery->loss.sentmap, &iter);
+    const quicly_sent_packet_t *sent;
+    size_t coalesced = 0;
+    while ((sent = quicly_sentmap_get(&iter))->packet_number != UINT64_MAX) {
+        if (sent->pmtud_datagram_size == 1280 && sent->cc_bytes_in_flight < 1280)
+            ++coalesced;
+        quicly_sentmap_skip(&iter);
+    }
+    ok(coalesced == 1); /* count the datagram once, even though it contains multiple QUIC packets */
+
+    for (size_t i = 0;
+         i != 20 && (!ptls_handshake_is_complete(client->crypto.tls) || !ptls_handshake_is_complete(server->crypto.tls)); ++i) {
+        int64_t next = quicly_get_first_timeout(client), server_next = quicly_get_first_timeout(server);
+        if (server_next < next)
+            next = server_next;
+        if (next > quic_now)
+            quic_now = next;
+        transmit_with_mtu(client, server, UINT16_MAX);
+        transmit_with_mtu(server, client, 1200);
+    }
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ptls_handshake_is_complete(client->crypto.tls));
+    ok(ptls_handshake_is_complete(server->crypto.tls));
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void pmtud_receive_datagram(quicly_receive_datagram_frame_t *self, quicly_conn_t *conn, ptls_iovec_t payload)
+{
+}
+
+static void test_pmtud_mixed_size_blackhole(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1376;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    /* Simulate a completed search followed by a reduction in the path MTU. */
+    reset_pmtud_search(client, ps, 1376, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1376, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+    char data[1500] = {0};
+    size_t dropped = 0;
+    for (size_t i = 0; i != 30 && ps->recovery->pmtud.current_mtu > 1200; ++i) {
+        /* Short header, DCID, packet number, tag, and DATAGRAM frame header. */
+        ptls_iovec_t large =
+            ptls_iovec_init(data, 1376 - 1 - get_dcid(client, 0)->len - QUICLY_SEND_PN_SIZE - QUICLY_AEAD_TAG_SIZE - 3);
+        quicly_send_datagram_frames(client, &large, 1);
+        dropped += transmit_with_mtu(client, server, 1200);
+        quic_now += 10;
+        ptls_iovec_t small = ptls_iovec_init(data, 1);
+        quicly_send_datagram_frames(client, &small, 1);
+        transmit_with_mtu(client, server, 1200);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        transmit_with_mtu(client, server, 1200);
+        if (i == 1) {
+            /* Isolated full-size losses followed by a successful full-size ACK must not trigger fallback. */
+            ok(ps->recovery->pmtud.lost_datagrams != 0);
+            ok(ps->recovery->pmtud.current_mtu == 1376);
+            quicly_send_datagram_frames(client, &large, 1);
+            ok(transmit_with_mtu(client, server, 1376) == 0);
+            quic_now += 30;
+            transmit_with_mtu(server, client, UINT16_MAX);
+            ok(ps->recovery->pmtud.lost_datagrams == 0);
+            ok(ps->recovery->pmtud.current_mtu == 1376);
+        }
+    }
+    ok(dropped >= 3);
+    ok(ps->recovery->loss.pto_count == 0);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->max_udp_payload_size == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+    /* the reduced size works, and subsequent old losses must not count against the new search */
+    ptls_iovec_t smaller = ptls_iovec_init(data, 1100);
+    quicly_send_datagram_frames(client, &smaller, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_below_max_blackhole(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1376;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    /* simulate a completed search followed by a reduction in the path MTU */
+    reset_pmtud_search(client, ps, 1376, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1376, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+    char data[1500] = {0};
+    size_t dropped = 0;
+    for (size_t i = 0; i != 30 && ps->recovery->pmtud.current_mtu > 1200; ++i) {
+        /* short header, DCID, packet number, tag, and DATAGRAM frame header */
+        ptls_iovec_t large =
+            ptls_iovec_init(data, 1300 - 1 - get_dcid(client, 0)->len - QUICLY_SEND_PN_SIZE - QUICLY_AEAD_TAG_SIZE - 3);
+        quicly_send_datagram_frames(client, &large, 1);
+        dropped += transmit_with_mtu(client, server, 1200);
+        quic_now += 10;
+        ptls_iovec_t small = ptls_iovec_init(data, 1);
+        quicly_send_datagram_frames(client, &small, 1);
+        transmit_with_mtu(client, server, 1200);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        transmit_with_mtu(client, server, 1200);
+    }
+    ok(dropped >= 3);
+    ok(ps->recovery->loss.pto_count == 0);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->max_udp_payload_size == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+    /* the reduced size works, and subsequent old losses must not count against the new search */
+    ptls_iovec_t smaller = ptls_iovec_init(data, 1100);
+    quicly_send_datagram_frames(client, &smaller, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_partial_stream_blackhole(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1376;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1376, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1376, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+    char data[1250] = {0};
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_streambuf_egress_write(stream, data, sizeof(data)) == 0);
+    size_t dropped = transmit_with_mtu(client, server, 1200);
+    for (size_t i = 0; i < 30; ++i) {
+        quic_now += 10;
+        ptls_iovec_t small = ptls_iovec_init(data, 1);
+        quicly_send_datagram_frames(client, &small, 1);
+        dropped += transmit_with_mtu(client, server, 1200);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        dropped += transmit_with_mtu(client, server, 1200);
+    }
+    quicly_stream_t *received = quicly_get_stream(server, stream->stream_id);
+    size_t recv_len = received == NULL ? 0 : quicly_streambuf_ingress_get(received).len;
+    ok(dropped >= 3);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(recv_len == sizeof(data));
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
@@ -4077,6 +4796,12 @@ int main(int argc, char **argv)
     subtest("migration-during-handshake", test_migration_during_handshake);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
+    subtest("egress-udp-ceiling", test_egress_udp_ceiling);
+    subtest("multipath-pmtud", test_multipath_pmtud);
+    subtest("pmtud-handshake-blackhole", test_pmtud_handshake_blackhole);
+    subtest("pmtud-mixed-size-blackhole", test_pmtud_mixed_size_blackhole);
+    subtest("pmtud-below-max-blackhole", test_pmtud_below_max_blackhole);
+    subtest("pmtud-partial-stream-blackhole", test_pmtud_partial_stream_blackhole);
 
     subtest("multipath-negotiation", test_multipath_negotiation);
     subtest("multipath-lazy-recovery", test_multipath_lazy_recovery);

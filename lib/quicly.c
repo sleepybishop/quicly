@@ -279,8 +279,22 @@ struct st_quicly_conn_path_t {
     uint32_t path_id;
 };
 
+typedef struct st_quicly_pmtud_t {
+    enum { QUICLY_PMTUD_STATE_SEARCHING, QUICLY_PMTUD_STATE_SEARCH_COMPLETE } state;
+    uint16_t current_mtu;
+    uint16_t lower_bound;
+    uint16_t upper_bound;
+    uint16_t probe_size;
+    uint64_t probe_pn;
+    uint8_t lost_probes;
+    uint8_t lost_datagrams;
+    uint64_t blackhole_start_pn;
+    int64_t next_search_at;
+} quicly_pmtud_t;
+
 typedef struct st_quicly_path_recovery_t {
     struct st_quicly_path_space_t *path_space;
+    quicly_pmtud_t pmtud;
     /* ingress PN space for 1-RTT application epoch */
     struct st_quicly_pn_space_t *pn_space;
     /* loss recovery state */
@@ -436,7 +450,8 @@ struct st_quicly_conn_t {
      *
      */
     struct {
-
+        /* additional ceiling negotiated after handshake */
+        uint16_t max_udp_payload_size;
         /**
          *
          */
@@ -2518,6 +2533,54 @@ static void stringify_address(char *buf, struct sockaddr *sa)
     sprintf(p, "%" PRIu16, port);
 }
 
+static uint16_t max_udp_payload_size_allowed_by_peer(quicly_conn_t *conn)
+{
+    uint64_t max_allowed = conn->super.remote.transport_params.max_udp_payload_size;
+    if (max_allowed == 0 || max_allowed > UINT16_MAX)
+        max_allowed = UINT16_MAX;
+    uint16_t local_max = get_egress_context(conn)->max_udp_payload_size;
+    if (local_max != 0 && max_allowed > local_max)
+        max_allowed = local_max;
+    if (conn->egress.max_udp_payload_size != 0 && max_allowed > conn->egress.max_udp_payload_size)
+        max_allowed = conn->egress.max_udp_payload_size;
+    return (uint16_t)max_allowed;
+}
+
+static uint16_t pmtud_max_allowed(quicly_conn_t *conn)
+{
+    uint16_t max_allowed = max_udp_payload_size_allowed_by_peer(conn);
+    return max_allowed < 1472 ? max_allowed : 1472;
+}
+
+static void reset_pmtud_search(quicly_conn_t *conn, quicly_path_space_t *ps, uint16_t base_mtu, int64_t next_search_at)
+{
+    uint16_t max_allowed = pmtud_max_allowed(conn);
+    if (base_mtu > max_allowed)
+        base_mtu = max_allowed;
+
+    ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCHING;
+    ps->recovery->pmtud.current_mtu = base_mtu;
+    ps->recovery->pmtud.lower_bound = base_mtu;
+    ps->recovery->pmtud.upper_bound = max_allowed;
+    ps->recovery->pmtud.probe_size = 0;
+    ps->recovery->pmtud.probe_pn = UINT64_MAX;
+    ps->recovery->pmtud.lost_probes = 0;
+    ps->recovery->pmtud.lost_datagrams = 0;
+    ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+    ps->recovery->pmtud.next_search_at = next_search_at;
+    ps->recovery->max_udp_payload_size = base_mtu;
+}
+
+static void init_congestion_control(quicly_conn_t *conn, quicly_path_recovery_t *recovery, size_t path_index)
+{
+    uint16_t mtu = path_index == 0 ? conn->super.ctx->transport_params.max_udp_payload_size : recovery->max_udp_payload_size;
+    uint16_t max_allowed = max_udp_payload_size_allowed_by_peer(conn);
+    if (mtu > max_allowed)
+        mtu = max_allowed;
+    quicly_cc_conf_t *conf = &get_egress_context(conn)->cc;
+    conf->init_cc->cb(conf->init_cc, &recovery->cc, conf, mtu, conn->stash.now);
+}
+
 static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_space_t *ps, size_t path_index)
 {
     if (ps->recovery != NULL)
@@ -2560,13 +2623,16 @@ static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_sp
     recovery->max_udp_payload_size = conn->super.ctx->initial_egress_max_udp_payload_size;
     if (path_index > 0 && recovery->max_udp_payload_size > QUICLY_MIN_CLIENT_INITIAL_SIZE)
         recovery->max_udp_payload_size = QUICLY_MIN_CLIENT_INITIAL_SIZE;
-    if (recovery->max_udp_payload_size > conn->super.remote.transport_params.max_udp_payload_size)
-        recovery->max_udp_payload_size = conn->super.remote.transport_params.max_udp_payload_size;
-    uint16_t cc_mtu = path_index == 0 ? conn->super.ctx->transport_params.max_udp_payload_size : recovery->max_udp_payload_size;
-    if (cc_mtu > conn->super.remote.transport_params.max_udp_payload_size)
-        cc_mtu = conn->super.remote.transport_params.max_udp_payload_size;
-    get_egress_context(conn)->cc.init_cc->cb(get_egress_context(conn)->cc.init_cc, &recovery->cc, &get_egress_context(conn)->cc,
-                                             cc_mtu, conn->stash.now);
+    uint16_t max_allowed =
+        get_egress_context(conn)->enable_pmtud ? pmtud_max_allowed(conn) : max_udp_payload_size_allowed_by_peer(conn);
+    if (recovery->max_udp_payload_size > max_allowed)
+        recovery->max_udp_payload_size = max_allowed;
+    recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCHING;
+    recovery->pmtud.current_mtu = recovery->max_udp_payload_size;
+    recovery->pmtud.lower_bound = recovery->max_udp_payload_size;
+    recovery->pmtud.upper_bound = max_allowed;
+    recovery->pmtud.probe_pn = UINT64_MAX;
+    init_congestion_control(conn, recovery, path_index);
     if (path_index > 0 && conn->path_spaces[0] != NULL && recovery->cc.type != conn->path_spaces[0]->recovery->cc.type &&
         !conn->path_spaces[0]->recovery->cc.type->cc_switch(&recovery->cc)) {
         quicly_loss_dispose(&recovery->loss);
@@ -2590,6 +2656,10 @@ static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_sp
 
 static quicly_error_t alloc_path_space(quicly_conn_t *conn, size_t path_index, uint32_t path_id)
 {
+    if (get_egress_context(conn)->max_udp_payload_size != 0 &&
+        get_egress_context(conn)->max_udp_payload_size < QUICLY_MIN_CLIENT_INITIAL_SIZE)
+        return QUICLY_TRANSPORT_ERROR_INTERNAL;
+
     quicly_path_space_t *ps;
     if (path_index == 0) {
         ps = &conn->path_space_0;
@@ -3074,6 +3144,11 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
 
     assert(ps->addrs[0]->path_space == ps);
     conn->super.stats.num_paths.promoted += 1;
+
+    /* PMTU is a property of the address tuple. Start from QUIC's minimum datagram size after migration instead of carrying the
+     * old tuple's discovered value and any outstanding search state onto the new route. */
+    if (get_egress_context(conn)->enable_pmtud)
+        reset_pmtud_search(conn, ps, 1200, conn->stash.now);
 
     /* reset CC */
     ps->recovery->cc.type->cc_init->cb(ps->recovery->cc.type->cc_init, &ps->recovery->cc, &get_egress_context(conn)->cc,
@@ -3965,6 +4040,65 @@ Fail:
     return NULL;
 }
 
+static void clamp_path_max_udp_payload_sizes(quicly_conn_t *conn, int reset_pmtud_search)
+{
+    int enable_pmtud = get_egress_context(conn)->enable_pmtud;
+    uint16_t max_allowed = enable_pmtud ? pmtud_max_allowed(conn) : max_udp_payload_size_allowed_by_peer(conn);
+
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+        quicly_path_space_t *ps = conn->path_spaces[i];
+        if (ps == NULL || ps->recovery == NULL)
+            continue;
+        if (ps->recovery->max_udp_payload_size > max_allowed)
+            ps->recovery->max_udp_payload_size = max_allowed;
+        if (!enable_pmtud && !reset_pmtud_search)
+            continue;
+        if (ps->recovery->pmtud.current_mtu > max_allowed) {
+            ps->recovery->pmtud.current_mtu = max_allowed;
+            ps->recovery->pmtud.lost_datagrams = 0;
+            ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+        }
+        if (ps->recovery->pmtud.lower_bound > max_allowed)
+            ps->recovery->pmtud.lower_bound = max_allowed;
+        if (reset_pmtud_search) {
+            if (ps->recovery->pmtud.upper_bound != max_allowed) {
+                ps->recovery->pmtud.upper_bound = max_allowed;
+                ps->recovery->pmtud.state = ps->recovery->pmtud.upper_bound - ps->recovery->pmtud.lower_bound < 10
+                                                ? QUICLY_PMTUD_STATE_SEARCH_COMPLETE
+                                                : QUICLY_PMTUD_STATE_SEARCHING;
+                ps->recovery->pmtud.lost_probes = 0;
+                ps->recovery->pmtud.next_search_at = 0;
+            }
+        } else {
+            ps->recovery->pmtud.upper_bound = max_allowed;
+        }
+        /* a late ACK of a previous larger probe must not raise the ceiling */
+        if (ps->recovery->pmtud.probe_size > max_allowed) {
+            ps->recovery->pmtud.probe_pn = UINT64_MAX;
+            ps->recovery->pmtud.probe_size = 0;
+            ps->recovery->pmtud.lost_probes = 0;
+        }
+    }
+}
+
+static void quicly_pmtud_on_remote_transport_params(quicly_conn_t *conn)
+{
+    clamp_path_max_udp_payload_sizes(conn, 0);
+}
+
+static void pmtud_raise_base_to_current_max(quicly_path_space_t *ps)
+{
+    if (ps->recovery->max_udp_payload_size > ps->recovery->pmtud.upper_bound)
+        ps->recovery->max_udp_payload_size = ps->recovery->pmtud.upper_bound;
+    if (ps->recovery->pmtud.current_mtu < ps->recovery->max_udp_payload_size) {
+        ps->recovery->pmtud.current_mtu = ps->recovery->max_udp_payload_size;
+        ps->recovery->pmtud.lost_datagrams = 0;
+        ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+    }
+    if (ps->recovery->pmtud.lower_bound < ps->recovery->max_udp_payload_size)
+        ps->recovery->pmtud.lower_bound = ps->recovery->max_udp_payload_size;
+}
+
 static int client_collected_extensions(ptls_t *tls, ptls_handshake_properties_t *properties, ptls_raw_extension_t *slots)
 {
     quicly_conn_t *conn = (void *)((char *)properties - offsetof(quicly_conn_t, crypto.handshake_properties));
@@ -4040,6 +4174,7 @@ static int client_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
     /* store the results */
     conn->super.remote.transport_params = params;
     conn->super.remote.max_path_id = params.initial_max_path_id;
+    quicly_pmtud_on_remote_transport_params(conn);
     ack_frequency_set_next_update_at(conn);
 
 Exit:
@@ -4165,6 +4300,10 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
         APPLY(max_streams_bidi);
         APPLY(max_streams_uni);
         APPLY(reset_stream_at);
+        if (resumed_transport_params->max_udp_payload_size >= QUICLY_MIN_CLIENT_INITIAL_SIZE) {
+            APPLY(max_udp_payload_size);
+            quicly_pmtud_on_remote_transport_params(conn);
+        }
 #undef APPLY
         if ((ret = apply_remote_transport_params(conn)) != 0)
             goto Exit;
@@ -4219,6 +4358,7 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
             goto Exit;
         }
         conn->super.remote.max_path_id = conn->super.remote.transport_params.initial_max_path_id;
+        quicly_pmtud_on_remote_transport_params(conn);
     }
 
     /* setup ack frequency */
@@ -4235,8 +4375,11 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
             size = conn->super.ctx->transport_params.max_udp_payload_size;
         ps->recovery->max_udp_payload_size = size;
     }
-    if (ps->recovery->max_udp_payload_size > conn->super.remote.transport_params.max_udp_payload_size)
-        ps->recovery->max_udp_payload_size = conn->super.remote.transport_params.max_udp_payload_size;
+    uint16_t max_allowed = max_udp_payload_size_allowed_by_peer(conn);
+    if (ps->recovery->max_udp_payload_size > max_allowed)
+        ps->recovery->max_udp_payload_size = max_allowed;
+    if (get_egress_context(conn)->enable_pmtud)
+        pmtud_raise_base_to_current_max(ps);
 
     /* set transport_parameters extension to be sent in EE */
     assert(properties->additional_extensions == NULL);
@@ -5147,6 +5290,35 @@ static int path_can_send_streams(quicly_conn_t *conn, size_t path_index, unsigne
     return *can_send_data;
 }
 
+static int path_can_send_pmtud_probe(quicly_conn_t *conn, size_t path_index)
+{
+    if (!get_egress_context(conn)->enable_pmtud || !ptls_handshake_is_complete(conn->crypto.tls) || conn->application == NULL ||
+        !conn->application->one_rtt_writable || path_index >= PTLS_ELEMENTSOF(conn->path_spaces))
+        return 0;
+
+    quicly_path_space_t *ps = conn->path_spaces[path_index];
+    if (ps == NULL || ps->addrs[0] == NULL || ps->addrs[0]->abandoned || ps->addrs[0]->probe_only ||
+        !path_can_send_packet(conn, path_index) || (ps->recovery->loss.pto_count >= 2 && path_has_healthy_alternative(conn, ps)) ||
+        ps->addrs[0]->path_challenge.send_at != INT64_MAX || ps->addrs[0]->path_response.send_ || ps->recovery->pmtud.probe_pn != UINT64_MAX)
+        return 0;
+
+    uint16_t upper = ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? pmtud_max_allowed(conn) : ps->recovery->pmtud.upper_bound;
+    uint16_t lower = ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? ps->recovery->pmtud.current_mtu : ps->recovery->pmtud.lower_bound;
+    if (upper < lower || upper - lower < 10)
+        return 0;
+
+    if (ps->is_backup) {
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            quicly_path_space_t *other = conn->path_spaces[i];
+            if (other != NULL && other->addrs[0] != NULL && !other->addrs[0]->abandoned && !other->addrs[0]->probe_only &&
+                path_can_send_packet(conn, i) && other->recovery->loss.pto_count < 2 && !other->is_backup)
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
 int64_t quicly_get_first_timeout(quicly_conn_t *conn)
 {
     if (conn->super.state >= QUICLY_STATE_CLOSING) {
@@ -5238,6 +5410,13 @@ int64_t quicly_get_first_timeout(quicly_conn_t *conn)
             at = conn->initial->super.send_ack_at;
         if (conn->handshake != NULL && conn->handshake->super.unacked_count != 0 && conn->handshake->super.send_ack_at < at)
             at = conn->handshake->super.send_ack_at;
+    }
+
+    if (get_egress_context(conn)->enable_pmtud && ptls_handshake_is_complete(conn->crypto.tls)) {
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            if (path_can_send_pmtud_probe(conn, i) && conn->path_spaces[i]->recovery->pmtud.next_search_at < at)
+                at = conn->path_spaces[i]->recovery->pmtud.next_search_at;
+        }
     }
 
     return at;
@@ -5358,6 +5537,10 @@ struct st_quicly_send_context_t {
          * if the target datagram should be padded to full size
          */
         uint8_t full_size : 1;
+        /**
+         * when non-zero, the size to which a full-size datagram is padded instead of the path's current maximum
+         */
+        uint16_t full_size_value;
     } target;
     /**
      * output buffer into which list of datagrams is written
@@ -5377,6 +5560,10 @@ struct st_quicly_send_context_t {
     uint8_t suppress_streams : 1;
     /** suppress emission of stream and datagram data */
     uint8_t maintenance_only : 1;
+    /** only attempt to emit a due PMTUD probe */
+    uint8_t pmtud_probe_only : 1;
+    /** last ack-eliciting packet in the datagram being coalesced, awaiting its final UDP payload size. */
+    quicly_sent_packet_t *pmtud_datagram_packet;
     /**
      * buffer in which packets are built
      */
@@ -5441,8 +5628,11 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
         *s->dst++ = QUICLY_FRAME_TYPE_PADDING;
 
     if (!coalesced && s->target.full_size) {
-        assert(s->num_datagrams == 0 || s->datagrams[s->num_datagrams - 1].iov_len == ps->recovery->max_udp_payload_size);
-        const size_t max_size = s->datagram_capacity - QUICLY_AEAD_TAG_SIZE;
+        size_t full_size = s->datagram_capacity;
+        if (s->target.full_size_value != 0 && s->target.full_size_value < full_size)
+            full_size = s->target.full_size_value;
+        assert(s->num_datagrams == 0 || s->datagrams[s->num_datagrams - 1].iov_len == full_size);
+        const size_t max_size = full_size - QUICLY_AEAD_TAG_SIZE;
         assert(s->dst - s->payload_buf.datagram <= max_size);
         memset(s->dst, QUICLY_FRAME_TYPE_PADDING, s->payload_buf.datagram + max_size - s->dst);
         s->dst = s->payload_buf.datagram + max_size;
@@ -5513,8 +5703,10 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
         packet_bytes_in_flight = 0;
     }
     if (quicly_sentmap_is_open(&ps->recovery->loss.sentmap)) {
-        if (s->target.ack_eliciting)
+        if (s->target.ack_eliciting) {
             ps->recovery->loss.sentmap._pending_packet->data.packet.ack_eliciting = 1;
+            s->pmtud_datagram_packet = &ps->recovery->loss.sentmap._pending_packet->data.packet;
+        }
         quicly_sentmap_commit(&ps->recovery->loss.sentmap, (uint16_t)packet_bytes_in_flight, on_promoted_path);
     }
 
@@ -5545,6 +5737,10 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
         ++conn->super.stats.num_packets.sent_promoted_paths;
 
     if (!coalesced) {
+        if (s->pmtud_datagram_packet != NULL) {
+            s->pmtud_datagram_packet->pmtud_datagram_size = (uint16_t)datagram_size;
+            s->pmtud_datagram_packet = NULL;
+        }
         conn->super.stats.num_bytes.sent += datagram_size;
         path->bytes_sent += datagram_size;
         s->datagrams[s->num_datagrams++] = (struct iovec){.iov_base = s->payload_buf.datagram, .iov_len = datagram_size};
@@ -5682,6 +5878,7 @@ static quicly_error_t do_allocate_frame(quicly_conn_t *conn, quicly_send_context
             return QUICLY_ERROR_SENDBUF_FULL;
         s->target.cipher = s->current.cipher;
         s->target.full_size = 0;
+        s->target.full_size_value = 0;
         s->dst = s->payload_buf.datagram;
         s->dst_end = s->dst + s->datagram_capacity;
     }
@@ -6353,6 +6550,26 @@ static void handle_lost_packet(quicly_conn_t *conn, quicly_path_space_t *ps, con
 {
     assert(lost_packet->cc_bytes_in_flight != 0);
 
+    int is_pmtud_probe = lost_packet->is_pmtud_probe;
+    if (is_pmtud_probe && ps != NULL && ps->recovery->pmtud.probe_pn != UINT64_MAX && lost_packet->packet_number == ps->recovery->pmtud.probe_pn) {
+        ps->recovery->pmtud.lost_probes++;
+        ps->recovery->pmtud.probe_pn = UINT64_MAX;
+        if (ps->recovery->pmtud.lost_probes >= 3) {
+            ps->recovery->pmtud.upper_bound = ps->recovery->pmtud.probe_size - 1;
+            ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+            ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000;
+        } else {
+            ps->recovery->pmtud.next_search_at = conn->stash.now + 1000;
+        }
+    }
+    /* small packets can keep being acknowledged while larger datagrams above the base MTU are black-holed; their ACKs reset the
+     * PTO count, so also track size-dependent loss, excluding upward probes and packets predating the last confirmation or reset */
+    if (get_egress_context(conn)->enable_pmtud && !is_pmtud_probe && ps->recovery->pmtud.current_mtu > 1200 &&
+        lost_packet->packet_number >= ps->recovery->pmtud.blackhole_start_pn && lost_packet->pmtud_datagram_size > 1200 &&
+        lost_packet->pmtud_datagram_size <= ps->recovery->pmtud.current_mtu && ++ps->recovery->pmtud.lost_datagrams >= 3) {
+        reset_pmtud_search(conn, ps, 1200, conn->stash.now + 5000);
+    }
+
     ++conn->super.stats.num_packets.lost;
     ++ps->recovery->num_packets.lost;
     if (is_time_threshold)
@@ -6363,9 +6580,9 @@ static void handle_lost_packet(quicly_conn_t *conn, quicly_path_space_t *ps, con
         PTLS_LOG_ELEMENT_NUMBER(pn, lost_packet->packet_number);
         PTLS_LOG_ELEMENT_NUMBER(packet_type, lost_packet->ack_epoch);
     });
-    notify_congestion_to_cc(conn, ps, lost_packet->cc_bytes_in_flight, lost_packet->packet_number, next_pn);
-    QUICLY_PROBE(QUICTRACE_CC_LOST, conn, conn->stash.now, &ps->recovery->loss.rtt, ps->recovery->cc.cwnd,
-                 ps->recovery->loss.sentmap.bytes_in_flight);
+    if (!is_pmtud_probe)
+        notify_congestion_to_cc(conn, ps, lost_packet->cc_bytes_in_flight, lost_packet->packet_number, next_pn);
+    QUICLY_PROBE(QUICTRACE_CC_LOST, conn, conn->stash.now, &ps->recovery->loss.rtt, ps->recovery->cc.cwnd, ps->recovery->loss.sentmap.bytes_in_flight);
 }
 
 static void on_loss_detected(quicly_loss_t *loss, const quicly_sent_packet_t *lost_packet, int is_time_threshold)
@@ -7073,6 +7290,9 @@ static quicly_error_t send_path_challenge(quicly_conn_t *conn, quicly_send_conte
     }
     s->dst = quicly_encode_path_challenge_frame(s->dst, is_response, data);
     s->target.full_size = 1; /* pad up to available credit; short probe validates only the address */
+    if (get_egress_context(conn)->enable_pmtud && s->num_datagrams == 0 &&
+        (size_t)(s->dst - s->payload_buf.datagram) + 1 <= QUICLY_MIN_CLIENT_INITIAL_SIZE - QUICLY_AEAD_TAG_SIZE)
+        s->target.full_size_value = QUICLY_MIN_CLIENT_INITIAL_SIZE;
 
     if (!is_response) {
         ++conn->super.stats.num_frames_sent.path_challenge;
@@ -7318,6 +7538,98 @@ static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send
     return 0;
 }
 
+static quicly_error_t send_pmtud_probe(quicly_conn_t *conn, quicly_send_context_t *s)
+{
+    /* only send a standalone probe when no packet has been started and the path is eligible */
+    if (s->num_datagrams > 0 || s->target.first_byte_at != NULL || !path_can_send_pmtud_probe(conn, s->path_index))
+        return 0;
+
+    quicly_path_space_t *ps = get_send_path(conn, s)->path_space;
+
+    /* limit probing frequency */
+    if (conn->stash.now < ps->recovery->pmtud.next_search_at)
+        return 0;
+
+    if (ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE) {
+        ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCHING;
+        ps->recovery->pmtud.lower_bound = ps->recovery->pmtud.current_mtu;
+        ps->recovery->pmtud.upper_bound = pmtud_max_allowed(conn);
+        ps->recovery->pmtud.lost_probes = 0;
+    }
+
+    uint16_t next_probe_size = (ps->recovery->pmtud.lower_bound + ps->recovery->pmtud.upper_bound + 1) / 2;
+    if (ps->recovery->pmtud.upper_bound - ps->recovery->pmtud.lower_bound < 10) {
+        /* stop searching */
+        ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+        ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000; /* Search again in 600s */
+        return 0;
+    }
+
+    /* A probe consumes congestion and pacing windows. Defer without leaving an expired timer armed if there is not enough room for
+     * the complete probe. An ACK or another input event can cause an earlier retry. */
+    if (s->send_window < next_probe_size) {
+        ps->recovery->pmtud.next_search_at = conn->stash.now + 1000;
+        return 0;
+    }
+
+    /* We have a probe size! Let's temporarily override max_udp_payload_size and allocate a packet */
+    uint16_t orig_max = ps->recovery->max_udp_payload_size;
+    ps->recovery->max_udp_payload_size = next_probe_size;
+
+    quicly_error_t ret;
+
+    /* Allocate the probe packet */
+    if ((ret = do_allocate_frame(conn, s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0) {
+        ps->recovery->max_udp_payload_size = orig_max;
+        if (ret == QUICLY_ERROR_SENDBUF_FULL) {
+            ps->recovery->pmtud.next_search_at = conn->stash.now + 1000;
+            return 0;
+        }
+        return ret;
+    }
+
+    /* Add PING frame */
+    *s->dst++ = QUICLY_FRAME_TYPE_PING;
+    ++conn->super.stats.num_frames_sent.ping;
+    s->target.ack_eliciting = 1;
+    s->target.full_size = 1;
+
+    /* Remember next PN to be assigned to this probe */
+    uint64_t probe_pn = ps->recovery->packet_number;
+    assert(quicly_sentmap_is_open(&ps->recovery->loss.sentmap));
+    ps->recovery->loss.sentmap._pending_packet->data.packet.is_pmtud_probe = 1;
+
+    /* Commit the probe packet! */
+    if ((ret = commit_send_packet(conn, s, 0)) != 0) {
+        ps->recovery->max_udp_payload_size = orig_max;
+        return ret;
+    }
+
+    /* Record probe info */
+    ps->recovery->pmtud.probe_pn = probe_pn;
+    ps->recovery->pmtud.probe_size = next_probe_size;
+
+    /* Restore max_udp_payload_size to the current verified MTU! */
+    ps->recovery->max_udp_payload_size = orig_max;
+
+    return 0;
+}
+
+static int has_plpmtu_sized_inflight_packets(quicly_loss_t *loss, uint16_t plpmtu)
+{
+    quicly_sentmap_iter_t iter;
+    const quicly_sent_packet_t *sent;
+
+    quicly_sentmap_init_iter(&loss->sentmap, &iter);
+    while ((sent = quicly_sentmap_get(&iter))->packet_number != UINT64_MAX) {
+        if (!sent->is_pmtud_probe && sent->cc_bytes_in_flight != 0 && sent->pmtud_datagram_size > 1200 &&
+            sent->pmtud_datagram_size <= plpmtu)
+            return 1;
+        quicly_sentmap_skip(&iter);
+    }
+    return 0;
+}
+
 static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_space_t *ps, size_t *min_packets_to_send,
                                               int *restrict_sending)
 {
@@ -7333,7 +7645,9 @@ static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_s
             ps->recovery->last_recovery_at = conn->stash.now_double;
 
         if (*restrict_sending) {
-
+            if (get_egress_context(conn)->enable_pmtud && ps->recovery->loss.pto_count >= 2 && ps->recovery->pmtud.current_mtu > 1200 &&
+                has_plpmtu_sized_inflight_packets(&ps->recovery->loss, ps->recovery->pmtud.current_mtu))
+                reset_pmtud_search(conn, ps, 1200, conn->stash.now + 5000);
             /* PTO: when handshake is in progress, send from the very first unacknowledged byte so as to maximize the chance of
              * making progress. When handshake is complete, transmit new data if any, else retransmit the oldest unacknowledged data
              * that is considered inflight. */
@@ -7369,7 +7683,7 @@ static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_s
 
 static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
 {
-    int restrict_sending = 0, ack_only = 0, clear_datagrams = 0;
+    int restrict_sending = 0, ack_only = 0, clear_datagrams = 0, sent_pmtud_probe = 0;
     int validation_only = !path_can_send_packet(conn, s->path_index);
     struct st_quicly_conn_path_t *path = get_send_path(conn, s);
     quicly_path_space_t *send_ps = path->path_space;
@@ -7443,6 +7757,19 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
     /* setup 0-RTT or 1-RTT send context (as the availability of the two epochs are mutually exclusive, we can try 1-RTT first as an
      * optimization), then send application data if that succeeds */
     if (setup_send_space(conn, QUICLY_EPOCH_1RTT, s) != NULL || setup_send_space(conn, QUICLY_EPOCH_0RTT, s) != NULL) {
+        /* A due PMTUD probe must be emitted before ordinary traffic so that a continuously backlogged connection cannot starve the
+         * search. The probe commits itself as a standalone datagram, so stop building packets for this call when one is sent. */
+        if (conn->application->one_rtt_writable && !s->maintenance_only && !validation_only && min_packets_to_send == 0 &&
+            !restrict_sending) {
+            if ((ret = send_pmtud_probe(conn, s)) != 0)
+                goto Exit;
+            if (s->num_datagrams != 0) {
+                sent_pmtud_probe = 1;
+                goto Exit;
+            }
+        }
+        if (s->pmtud_probe_only)
+            goto Exit;
         if (s->path_index != 0) { /* path validation on secondary paths and candidate addresses */
             assert(path != NULL);
             if (path->path_challenge.send_at <= conn->stash.now) {
@@ -7479,7 +7806,7 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                 }
             }
         }
-        if (validation_only)
+        if (validation_only || s->target.full_size_value != 0)
             goto Exit;
         /* non probing frames are sent only on path zero or on a validated active multipath path */
         if (s->path_index == 0 ||
@@ -7682,23 +8009,32 @@ Exit:
         if (ret == 0)
             ret = abandon_ret;
     }
-    if (ret == 0) {
+    if (ret == 0 && (!s->pmtud_probe_only || s->num_datagrams != 0)) {
         /* update timers, cc and delivery rate estimator states */
         int can_send_stream_data = scheduler_can_send(conn);
         int path_can_send_stream = can_send_stream_data && path == send_ps->addrs[0] && !path->abandoned && !s->maintenance_only &&
                                    !s->suppress_streams && !path->probe_only && path_is_validated(path);
         update_send_alarm(conn, can_send_stream_data, !path->abandoned && path == send_ps->addrs[0] ? send_ps : NULL);
-        update_ratemeter(conn, send_ps, path_can_send_stream, s->num_datagrams == s->max_datagrams,
+        update_ratemeter(conn, send_ps, path_can_send_stream, sent_pmtud_probe || s->num_datagrams == s->max_datagrams,
                          pacer_can_send_at(send_ps) > conn->stash.now);
         if (!restrict_sending && send_ps->recovery->loss.sentmap.bytes_in_flight >= send_ps->recovery->cc.cwnd) {
             enter_cc_limited(send_ps);
-        } else {
+        } else if (!sent_pmtud_probe) {
             exit_cc_limited(conn, send_ps, path_can_send_stream);
         }
         if (s->num_datagrams != 0)
             update_idle_timeout(conn, 0);
     }
     return ret;
+}
+
+int quicly_set_max_udp_payload_size(quicly_conn_t *conn, uint16_t max_size)
+{
+    if (conn == NULL || (max_size != 0 && max_size < QUICLY_MIN_CLIENT_INITIAL_SIZE))
+        return -1;
+    conn->egress.max_udp_payload_size = max_size;
+    clamp_path_max_udp_payload_sizes(conn, 1);
+    return 0;
 }
 
 void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, size_t num_datagrams)
@@ -8177,6 +8513,25 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
     if ((ret = send_path_maintenance(conn, &s)) != 0)
         goto Exit;
     /* otherwise, emit non-probing packets */
+    /* PMTUD deadlines are path-specific and must take precedence over the application path scheduler. Otherwise, ordinary traffic
+     * on a preferred path can indefinitely starve a due probe on another active path. */
+    if (s.num_datagrams == 0 && get_egress_context(conn)->enable_pmtud && ptls_handshake_is_complete(conn->crypto.tls)) {
+        s.pmtud_probe_only = 1;
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+            quicly_path_space_t *ps = conn->path_spaces[i];
+            if (!path_can_send_pmtud_probe(conn, i) || ps->recovery->loss.alarm_at <= conn->stash.now ||
+                ps->recovery->pmtud.next_search_at > conn->stash.now)
+                continue;
+            size_t packets_sent = 0;
+            if ((ret = quicly_send_on_path(conn, &s, i, &packets_sent)) != 0)
+                goto Exit;
+            if (packets_sent != 0)
+                break;
+        }
+        s.pmtud_probe_only = 0;
+    }
+    /* A send call returns datagrams for one path and one GSO segment size. If a path-validation or PMTUD probe was emitted above,
+     * return it by itself instead of appending scheduler-selected traffic that might use another path or datagram size. */
     if (s.num_datagrams == 0) {
         quicly_path_scheduler_t *sched =
             conn->super.ctx->path_scheduler != NULL ? conn->super.ctx->path_scheduler : &quicly_default_path_scheduler;
@@ -8701,11 +9056,13 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
                 includes_ack_eliciting = 1;
                 if (sent->cc_bytes_in_flight == 0) {
                     is_late_ack = 1;
-                    includes_late_ack = 1;
-                    largest_late_acked = pn_acked;
+                    if (!sent->is_pmtud_probe) {
+                        includes_late_ack = 1;
+                        largest_late_acked = pn_acked;
+                        if (ack_ps->recovery->pn_path_start <= pn_acked && ack_ps->recovery->cc.type->cc_on_late_ack != NULL)
+                            ack_ps->recovery->cc.type->cc_on_late_ack(&ack_ps->recovery->cc, pn_acked, conn->stash.now);
+                    }
                     ++conn->super.stats.num_packets.late_acked;
-                    if (ack_ps->recovery->pn_path_start <= pn_acked && ack_ps->recovery->cc.type->cc_on_late_ack != NULL)
-                        ack_ps->recovery->cc.type->cc_on_late_ack(&ack_ps->recovery->cc, pn_acked, conn->stash.now);
                 }
             }
             ++conn->super.stats.num_packets.ack_received;
@@ -8715,6 +9072,35 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
 
             int is_valid_pn = ack_ps->recovery->pn_path_start <= pn_acked;
             if (is_valid_pn) {
+                if (!sent->is_pmtud_probe && sent->pmtud_datagram_size >= ack_ps->recovery->pmtud.current_mtu &&
+                    pn_acked >= ack_ps->recovery->pmtud.blackhole_start_pn) {
+                    ack_ps->recovery->pmtud.lost_datagrams = 0;
+                    ack_ps->recovery->pmtud.blackhole_start_pn = pn_acked + 1;
+                }
+                if ((ack_ps->recovery->pmtud.probe_pn != UINT64_MAX && pn_acked == ack_ps->recovery->pmtud.probe_pn) ||
+                    (sent->is_pmtud_probe && sent->pmtud_datagram_size != 0 &&
+                     sent->pmtud_datagram_size == ack_ps->recovery->pmtud.probe_size &&
+                     sent->pmtud_datagram_size > ack_ps->recovery->pmtud.current_mtu &&
+                     sent->pmtud_datagram_size <= pmtud_max_allowed(conn))) {
+                    uint16_t probe_size = ack_ps->recovery->pmtud.probe_pn == pn_acked ? ack_ps->recovery->pmtud.probe_size : sent->pmtud_datagram_size;
+                    ack_ps->recovery->pmtud.current_mtu = probe_size;
+                    ack_ps->recovery->max_udp_payload_size = probe_size;
+                    ack_ps->recovery->pmtud.lower_bound = probe_size;
+                    if (ack_ps->recovery->pmtud.upper_bound < probe_size)
+                        ack_ps->recovery->pmtud.upper_bound = pmtud_max_allowed(conn);
+                    ack_ps->recovery->pmtud.probe_pn = UINT64_MAX;
+                    ack_ps->recovery->pmtud.probe_size = 0;
+                    ack_ps->recovery->pmtud.lost_probes = 0;
+                    ack_ps->recovery->pmtud.lost_datagrams = 0;
+                    ack_ps->recovery->pmtud.blackhole_start_pn = ack_ps->recovery->packet_number;
+                    if (ack_ps->recovery->pmtud.upper_bound - ack_ps->recovery->pmtud.lower_bound < 10) {
+                        ack_ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+                        ack_ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000;
+                    } else {
+                        ack_ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCHING;
+                        ack_ps->recovery->pmtud.next_search_at = conn->stash.now + 1000;
+                    }
+                }
                 if (largest_newly_acked.pn == UINT64_MAX || pn_acked > largest_newly_acked.pn) {
                     largest_newly_acked.pn = pn_acked;
                     largest_newly_acked.sent_at = sent->sent_at;
