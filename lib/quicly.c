@@ -285,10 +285,15 @@ typedef struct st_quicly_pmtud_t {
     uint16_t lower_bound;
     uint16_t upper_bound;
     uint16_t probe_size;
+    uint16_t blackhole_min_lost_size;
+    uint16_t blackhole_confirmed_size;
     uint64_t probe_pn;
     uint8_t lost_probes;
     uint8_t lost_datagrams;
     uint64_t blackhole_start_pn;
+    uint64_t blackhole_last_lost_pn;
+    uint64_t blackhole_next_loss_pn;
+    uint64_t blackhole_confirmed_pn;
     int64_t next_search_at;
 } quicly_pmtud_t;
 
@@ -2552,6 +2557,22 @@ static uint16_t pmtud_max_allowed(quicly_conn_t *conn)
     return max_allowed < 1472 ? max_allowed : 1472;
 }
 
+static void reset_pmtud_blackhole_episode(quicly_pmtud_t *pmtud)
+{
+    pmtud->lost_datagrams = 0;
+    pmtud->blackhole_min_lost_size = 0;
+    pmtud->blackhole_last_lost_pn = UINT64_MAX;
+    pmtud->blackhole_next_loss_pn = 0;
+}
+
+static void reset_pmtud_blackhole_state(quicly_pmtud_t *pmtud, uint64_t start_pn)
+{
+    reset_pmtud_blackhole_episode(pmtud);
+    pmtud->blackhole_start_pn = start_pn;
+    pmtud->blackhole_confirmed_pn = UINT64_MAX;
+    pmtud->blackhole_confirmed_size = 0;
+}
+
 static void reset_pmtud_search(quicly_conn_t *conn, quicly_path_space_t *ps, uint16_t base_mtu, int64_t next_search_at)
 {
     uint16_t max_allowed = pmtud_max_allowed(conn);
@@ -2565,8 +2586,7 @@ static void reset_pmtud_search(quicly_conn_t *conn, quicly_path_space_t *ps, uin
     ps->recovery->pmtud.probe_size = 0;
     ps->recovery->pmtud.probe_pn = UINT64_MAX;
     ps->recovery->pmtud.lost_probes = 0;
-    ps->recovery->pmtud.lost_datagrams = 0;
-    ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+    reset_pmtud_blackhole_state(&ps->recovery->pmtud, ps->recovery->packet_number);
     ps->recovery->pmtud.next_search_at = next_search_at;
     ps->recovery->max_udp_payload_size = base_mtu;
 }
@@ -2632,6 +2652,7 @@ static quicly_error_t activate_path_recovery(quicly_conn_t *conn, quicly_path_sp
     recovery->pmtud.lower_bound = recovery->max_udp_payload_size;
     recovery->pmtud.upper_bound = max_allowed;
     recovery->pmtud.probe_pn = UINT64_MAX;
+    reset_pmtud_blackhole_state(&recovery->pmtud, 0);
     init_congestion_control(conn, recovery, path_index);
     if (path_index > 0 && conn->path_spaces[0] != NULL && recovery->cc.type != conn->path_spaces[0]->recovery->cc.type &&
         !conn->path_spaces[0]->recovery->cc.type->cc_switch(&recovery->cc)) {
@@ -4055,8 +4076,7 @@ static void clamp_path_max_udp_payload_sizes(quicly_conn_t *conn, int reset_pmtu
             continue;
         if (ps->recovery->pmtud.current_mtu > max_allowed) {
             ps->recovery->pmtud.current_mtu = max_allowed;
-            ps->recovery->pmtud.lost_datagrams = 0;
-            ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+            reset_pmtud_blackhole_state(&ps->recovery->pmtud, ps->recovery->packet_number);
         }
         if (ps->recovery->pmtud.lower_bound > max_allowed)
             ps->recovery->pmtud.lower_bound = max_allowed;
@@ -4092,8 +4112,7 @@ static void pmtud_raise_base_to_current_max(quicly_path_space_t *ps)
         ps->recovery->max_udp_payload_size = ps->recovery->pmtud.upper_bound;
     if (ps->recovery->pmtud.current_mtu < ps->recovery->max_udp_payload_size) {
         ps->recovery->pmtud.current_mtu = ps->recovery->max_udp_payload_size;
-        ps->recovery->pmtud.lost_datagrams = 0;
-        ps->recovery->pmtud.blackhole_start_pn = ps->recovery->packet_number;
+        reset_pmtud_blackhole_state(&ps->recovery->pmtud, ps->recovery->packet_number);
     }
     if (ps->recovery->pmtud.lower_bound < ps->recovery->max_udp_payload_size)
         ps->recovery->pmtud.lower_bound = ps->recovery->max_udp_payload_size;
@@ -6563,11 +6582,22 @@ static void handle_lost_packet(quicly_conn_t *conn, quicly_path_space_t *ps, con
         }
     }
     /* small packets can keep being acknowledged while larger datagrams above the base MTU are black-holed; their ACKs reset the
-     * PTO count, so also track size-dependent loss, excluding upward probes and packets predating the last confirmation or reset */
+     * PTO count, so also track size-dependent loss across distinct flights, excluding probes and losses refuted by newer ACKs */
     if (get_egress_context(conn)->enable_pmtud && !is_pmtud_probe && ps->recovery->pmtud.current_mtu > 1200 &&
         lost_packet->packet_number >= ps->recovery->pmtud.blackhole_start_pn && lost_packet->pmtud_datagram_size > 1200 &&
-        lost_packet->pmtud_datagram_size <= ps->recovery->pmtud.current_mtu && ++ps->recovery->pmtud.lost_datagrams >= 3) {
-        reset_pmtud_search(conn, ps, 1200, conn->stash.now + 5000);
+        lost_packet->pmtud_datagram_size <= ps->recovery->pmtud.current_mtu) {
+        quicly_pmtud_t *pmtud = &ps->recovery->pmtud;
+        int refuted = pmtud->blackhole_confirmed_pn != UINT64_MAX && lost_packet->packet_number < pmtud->blackhole_confirmed_pn &&
+                      lost_packet->pmtud_datagram_size <= pmtud->blackhole_confirmed_size;
+        int same_flight = pmtud->lost_datagrams != 0 && lost_packet->packet_number < pmtud->blackhole_next_loss_pn;
+        if (!refuted && !same_flight) {
+            if (pmtud->blackhole_min_lost_size == 0 || lost_packet->pmtud_datagram_size < pmtud->blackhole_min_lost_size)
+                pmtud->blackhole_min_lost_size = lost_packet->pmtud_datagram_size;
+            pmtud->blackhole_last_lost_pn = lost_packet->packet_number;
+            pmtud->blackhole_next_loss_pn = ps->recovery->packet_number;
+            if (++pmtud->lost_datagrams >= 3)
+                reset_pmtud_search(conn, ps, 1200, conn->stash.now + 5000);
+        }
     }
 
     ++conn->super.stats.num_packets.lost;
@@ -9072,17 +9102,32 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
 
             int is_valid_pn = ack_ps->recovery->pn_path_start <= pn_acked;
             if (is_valid_pn) {
-                if (!sent->is_pmtud_probe && sent->pmtud_datagram_size >= ack_ps->recovery->pmtud.current_mtu &&
+                if (!sent->is_pmtud_probe && sent->pmtud_datagram_size > 1200 &&
                     pn_acked >= ack_ps->recovery->pmtud.blackhole_start_pn) {
-                    ack_ps->recovery->pmtud.lost_datagrams = 0;
-                    ack_ps->recovery->pmtud.blackhole_start_pn = pn_acked + 1;
+                    quicly_pmtud_t *pmtud = &ack_ps->recovery->pmtud;
+                    if (pmtud->blackhole_confirmed_pn == UINT64_MAX || pn_acked > pmtud->blackhole_confirmed_pn ||
+                        (pn_acked == pmtud->blackhole_confirmed_pn &&
+                         sent->pmtud_datagram_size > pmtud->blackhole_confirmed_size)) {
+                        pmtud->blackhole_confirmed_pn = pn_acked;
+                        pmtud->blackhole_confirmed_size = sent->pmtud_datagram_size;
+                    }
+                    if (pmtud->lost_datagrams == 0 || pmtud->blackhole_last_lost_pn == UINT64_MAX ||
+                        pn_acked > pmtud->blackhole_last_lost_pn) {
+                        if (sent->pmtud_datagram_size >= pmtud->current_mtu) {
+                            reset_pmtud_blackhole_episode(pmtud);
+                            pmtud->blackhole_start_pn = pn_acked + 1;
+                        } else if (pmtud->lost_datagrams != 0 && sent->pmtud_datagram_size >= pmtud->blackhole_min_lost_size) {
+                            reset_pmtud_blackhole_episode(pmtud);
+                        }
+                    }
                 }
                 if ((ack_ps->recovery->pmtud.probe_pn != UINT64_MAX && pn_acked == ack_ps->recovery->pmtud.probe_pn) ||
                     (sent->is_pmtud_probe && sent->pmtud_datagram_size != 0 &&
                      sent->pmtud_datagram_size == ack_ps->recovery->pmtud.probe_size &&
                      sent->pmtud_datagram_size > ack_ps->recovery->pmtud.current_mtu &&
                      sent->pmtud_datagram_size <= pmtud_max_allowed(conn))) {
-                    uint16_t probe_size = ack_ps->recovery->pmtud.probe_pn == pn_acked ? ack_ps->recovery->pmtud.probe_size : sent->pmtud_datagram_size;
+                    uint16_t probe_size = ack_ps->recovery->pmtud.probe_pn == pn_acked ? ack_ps->recovery->pmtud.probe_size
+                                                                                       : sent->pmtud_datagram_size;
                     ack_ps->recovery->pmtud.current_mtu = probe_size;
                     ack_ps->recovery->max_udp_payload_size = probe_size;
                     ack_ps->recovery->pmtud.lower_bound = probe_size;
@@ -9091,8 +9136,7 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
                     ack_ps->recovery->pmtud.probe_pn = UINT64_MAX;
                     ack_ps->recovery->pmtud.probe_size = 0;
                     ack_ps->recovery->pmtud.lost_probes = 0;
-                    ack_ps->recovery->pmtud.lost_datagrams = 0;
-                    ack_ps->recovery->pmtud.blackhole_start_pn = ack_ps->recovery->packet_number;
+                    reset_pmtud_blackhole_state(&ack_ps->recovery->pmtud, ack_ps->recovery->packet_number);
                     if (ack_ps->recovery->pmtud.upper_bound - ack_ps->recovery->pmtud.lower_bound < 10) {
                         ack_ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
                         ack_ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000;

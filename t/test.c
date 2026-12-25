@@ -4656,6 +4656,257 @@ static void test_pmtud_partial_stream_blackhole(void)
     quic_ctx = saved_ctx;
 }
 
+static size_t pmtud_dgram_payload_len(quicly_conn_t *conn, size_t udp_payload_size)
+{
+    /* short header, DCID, packet number, tag, and 3-byte DATAGRAM frame header */
+    return udp_payload_size - 1 - get_dcid(conn, 0)->len - QUICLY_SEND_PN_SIZE - QUICLY_AEAD_TAG_SIZE - 3;
+}
+
+static void test_pmtud_submtu_random_loss(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+    size_t dropped = 0;
+
+    /* scattered losses of sub-MTU datagrams with intervening same-size ACKs must not trigger fallback */
+    for (size_t i = 0; i != 6; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        dropped += transmit_with_mtu(client, server, 1200);
+        quic_now += 10;
+        quicly_send_datagram_frames(client, &small, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        ok(ps->recovery->pmtud.current_mtu == 1432);
+        ok(ps->recovery->pmtud.lost_datagrams == 1);
+
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        ok(ps->recovery->pmtud.current_mtu == 1432);
+        ok(ps->recovery->pmtud.lost_datagrams == 0);
+    }
+    ok(dropped == 6);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->max_udp_payload_size == 1432);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_submtu_burst_loss(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+
+    /* 3-packet sub-MTU burst drop followed by 3 same-size packets ACKed in the same ACK frame must be refuted */
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1200) == 1);
+    }
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+    }
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    /* 3-packet sub-MTU burst drop in one flight followed only by small packets must count as at most one flight */
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1200) == 1);
+    }
+    ptls_iovec_t smalls[3] = {small, small, small};
+    quicly_send_datagram_frames(client, smalls, 3);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+
+    /* a subsequent same-size ACK clears the single-flight loss */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    /* a GSO-padded full-MTU loss (1432 B) is not cleared by a smaller sub-MTU ACK (1400 B), only by >= 1432 B */
+    ptls_iovec_t gso_pair[2] = {submtu, submtu};
+    quicly_send_datagram_frames(client, gso_pair, 2);
+    ok(transmit_with_mtu(client, server, 1200) == 2);
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ok(ps->recovery->pmtud.blackhole_min_lost_size == 1432);
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ptls_iovec_t fullmtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1432));
+    quicly_send_datagram_frames(client, &fullmtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_intermediate_mtu_blackhole(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t large = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t medium = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1250));
+    size_t dropped = 0;
+
+    /* path MTU drops to 1300; ACKs of 1250 B datagrams (> 1200) must not mask blackholed 1400 B datagrams */
+    for (size_t i = 0; i != 30 && ps->recovery->pmtud.current_mtu > 1200; ++i) {
+        quicly_send_datagram_frames(client, &large, 1);
+        dropped += transmit_with_mtu(client, server, 1300);
+        quic_now += 10;
+        quicly_send_datagram_frames(client, &medium, 1);
+        ok(transmit_with_mtu(client, server, 1300) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+    }
+    ok(dropped >= 3);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->max_udp_payload_size == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_stale_ack_no_reset(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+
+    /* capture an older 1400 B datagram to deliver late after a newer 1400 B loss */
+    quicly_address_t destaddr, srcaddr;
+    struct iovec delayed_dgram[4];
+    uint8_t delayed_buf[8192];
+    size_t num_delayed = PTLS_ELEMENTSOF(delayed_dgram);
+    uint64_t delayed_pn = ps->recovery->packet_number;
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(quicly_send(client, &destaddr, &srcaddr, delayed_dgram, &num_delayed, delayed_buf, sizeof(delayed_buf)) == 0);
+    ok(num_delayed == 1);
+
+    /* flight 1: detect loss of the delayed datagram via a small datagram ACK */
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ok(ps->recovery->pmtud.blackhole_last_lost_pn == delayed_pn);
+
+    /* flight 2: drop a newer 1400 B datagram so blackhole_last_lost_pn > delayed_pn */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 1);
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 2);
+    ok(ps->recovery->pmtud.blackhole_last_lost_pn > delayed_pn);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+
+    /* now deliver the delayed older 1400 B datagram and its ACK; it must not clear the newer loss */
+    quicly_decoded_packet_t decoded[4];
+    size_t num_packets = decode_packets(decoded, delayed_dgram, 1);
+    for (size_t i = 0; i != num_packets; ++i)
+        ok(quicly_receive(server, NULL, &fake_address.sa, decoded + i) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 2);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+
+    /* one more dropped flight completes blackhole detection */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 1);
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
@@ -4802,6 +5053,10 @@ int main(int argc, char **argv)
     subtest("pmtud-mixed-size-blackhole", test_pmtud_mixed_size_blackhole);
     subtest("pmtud-below-max-blackhole", test_pmtud_below_max_blackhole);
     subtest("pmtud-partial-stream-blackhole", test_pmtud_partial_stream_blackhole);
+    subtest("pmtud-submtu-random-loss", test_pmtud_submtu_random_loss);
+    subtest("pmtud-submtu-burst-loss", test_pmtud_submtu_burst_loss);
+    subtest("pmtud-intermediate-mtu-blackhole", test_pmtud_intermediate_mtu_blackhole);
+    subtest("pmtud-stale-ack-no-reset", test_pmtud_stale_ack_no_reset);
 
     subtest("multipath-negotiation", test_multipath_negotiation);
     subtest("multipath-lazy-recovery", test_multipath_lazy_recovery);
