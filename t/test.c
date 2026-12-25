@@ -3625,7 +3625,8 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
             ok(compare_socket_address(&client->paths[0]->address.remote.sa, server_addr) == 0);
         }
         /* Replaying an Initial at a different tuple must not move the connection back. */
-        if ((directions & 1) && (packets[i].octets.base[0] & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_INITIAL) {
+        if ((directions & 1) &&
+            ((packets[i].octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_INITIAL) {
             ok(receive_handshake_copy(client, (void *)&client1, (void *)&server1, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
             ok(compare_socket_address(&client->paths[0]->address.remote.sa, server_addr) == 0);
         }
@@ -3653,7 +3654,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
         ok(receive_handshake_copy(server, server_addr, client_addr, &packets[i], 0) == 0);
         ok(compare_socket_address(&server->paths[0]->address.remote.sa, client_addr) == 0);
         if (QUICLY_PACKET_IS_LONG_HEADER(packets[i].octets.base[0]) &&
-            (packets[i].octets.base[0] & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_HANDSHAKE) {
+            ((packets[i].octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_HANDSHAKE) {
             saw_handshake = 1;
             ok(server->handshake_address_locked);
             /* A second change is rejected even though the configuration remains enabled. */

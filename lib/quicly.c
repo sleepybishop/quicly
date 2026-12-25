@@ -7257,7 +7257,8 @@ static int may_select_handshake_address(quicly_conn_t *conn, quicly_decoded_pack
         !QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]) || packet->version != conn->super.version ||
         packet->cid.dest.encrypted.len == 0)
         return 0;
-    unsigned type = packet->octets.base[0] & QUICLY_PACKET_TYPE_BITMASK;
+    /* tolerate a greased fixed bit (RFC 9287) when classifying long-header types */
+    unsigned type = (packet->octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK;
     if (type != QUICLY_PACKET_TYPE_INITIAL && type != QUICLY_PACKET_TYPE_HANDSHAKE)
         return 0;
     if (!quicly_is_client(conn) && type == QUICLY_PACKET_TYPE_INITIAL) {
