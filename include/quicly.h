@@ -787,7 +787,7 @@ struct st_quicly_conn_streamgroup_state_t {
             retire_connection_id, path_challenge, path_response, transport_close, application_close, handshake_done, datagram,     \
             ack_frequency, immediate_ack, reset_stream_at, path_ack, path_abandon, path_status, path_new_connection_id,            \
             path_retire_connection_id, max_path_id, paths_blocked, path_cids_blocked, ack_receive_timestamps,                      \
-            path_ack_receive_timestamps, fc_announce, fc_state, fc_key;                                                                                           \
+            path_ack_receive_timestamps, fc_announce, fc_state, fc_key;                                                            \
     } num_frames_received, num_frames_sent;                                                                                        \
     struct {                                                                                                                       \
         /**                                                                                                                        \
@@ -1027,7 +1027,7 @@ typedef struct st_quicly_path_stats_t {
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(paths_blocked, dir, apply)                                                                 \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_cids_blocked, dir, apply)                                                             \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(ack_receive_timestamps, dir, apply)                                                        \
-    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_ack_receive_timestamps, dir, apply) \
+    QUICLY_STATS__DO_FOREACH_NUM_FRAMES(path_ack_receive_timestamps, dir, apply)                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_announce, dir, apply)                                                                   \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_state, dir, apply)                                                                      \
     QUICLY_STATS__DO_FOREACH_NUM_FRAMES(fc_key, dir, apply)

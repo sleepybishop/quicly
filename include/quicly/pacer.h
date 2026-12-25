@@ -117,7 +117,7 @@ static inline uint64_t quicly_pacer_get_window_with_burst_limit(quicly_pacer_t *
     if (burst_window < bytes_per_msec)
         burst_window = bytes_per_msec;
 
-    /* Deduct the bytes allowed since the last update, saturating if the elapsed time is large. */
+    /* deduct the bytes allowed since the last update, saturating if the elapsed time is large */
     uint64_t elapsed = (uint64_t)now - (uint64_t)pacer->at;
     uint64_t delta = elapsed > UINT64_MAX / bytes_per_msec ? UINT64_MAX : elapsed * bytes_per_msec;
     uint64_t window;

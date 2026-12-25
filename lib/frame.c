@@ -48,7 +48,7 @@ static uint8_t *encode_ack_frame_core(uint8_t *dst, uint8_t *dst_end, quicly_ran
     do {                                                                                                                           \
         uint64_t _start = (start), _end = (end);                                                                                   \
         assert(_start < _end);                                                                                                     \
-        if ((size_t)(dst_end - dst) < quicly_encodev_capacity(_end - _start - 1) + reserve_tail)                                                  \
+        if ((size_t)(dst_end - dst) < quicly_encodev_capacity(_end - _start - 1) + reserve_tail)                                   \
             return NULL;                                                                                                           \
         dst = quicly_encodev(dst, _end - _start - 1);                                                                              \
     } while (0)

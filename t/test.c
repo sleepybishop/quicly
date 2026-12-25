@@ -1349,6 +1349,7 @@ static void test_transport_parameters(void)
         ok(decoded.max_receive_timestamps_per_ack == 0);
         ok(decoded.receive_timestamps_exponent == 0);
     }
+
     /* grease_quic_bit tests (RFC 9287) */
     static const uint8_t grease_quic_bit_bytes[] = {0x6a, 0xb2, 0x00};
     memset(&decoded, 0x55, sizeof(decoded));
@@ -1371,72 +1372,6 @@ static void test_transport_parameters(void)
     ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
     ok(decoded.grease_quic_bit == 1);
     ptls_buffer_dispose(&tp_buf);
-
-    {
-        /* Unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list. The wire
-         * count is retained separately for validation of an explicitly empty Available Versions list. */
-        ptls_buffer_t tp_buf;
-        ptls_buffer_init(&tp_buf, "", 0);
-        ok(encode_version_information_for_test(&tp_buf, 20) == 0);
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-        ok(decoded.version_information.num_available_versions == 21);
-        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-        ok(decoded.version_information.available_versions[1] == 0);
-        ptls_buffer_dispose(&tp_buf);
-
-        static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
-                                                  zero_version_bytes + sizeof(zero_version_bytes)) ==
-           QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
-
-        /* Clients advertise only the chosen version, because compatible first-flight conversion is not implemented. */
-        quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
-        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
-        ptls_buffer_init(&tp_buf, "", 0);
-        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-        ok(decoded.version_information.num_available_versions == 1);
-        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-        ok(decoded.version_information.available_versions[1] == 0);
-        ptls_buffer_dispose(&tp_buf);
-
-        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
-        ptls_buffer_init(&tp_buf, "", 0);
-        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-        size_t num_supported_versions = 0;
-        while (quicly_supported_versions[num_supported_versions] != 0)
-            ++num_supported_versions;
-        ok(decoded.version_information.num_available_versions == num_supported_versions);
-        for (size_t i = 0; i != num_supported_versions; ++i)
-            ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
-        ok(decoded.version_information.available_versions[num_supported_versions] == 0);
-        ptls_buffer_dispose(&tp_buf);
-
-        /* The server advertises deployment policy, which can intentionally be narrower than transport support and need not contain
-         * the Chosen Version. */
-        static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
-        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
-        ptls_buffer_init(&tp_buf, "", 0);
-        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-        ok(decoded.version_information.num_available_versions == 1);
-        ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
-        ok(decoded.version_information.available_versions[1] == 0);
-        ptls_buffer_dispose(&tp_buf);
-
-        /* A server can advertise an empty Fully Deployed Versions list during version-removal staging. */
-        ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
-        ptls_buffer_init(&tp_buf, "", 0);
-        ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-        ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-        ok(decoded.version_information.num_available_versions == 0);
-        ok(decoded.version_information.available_versions[0] == 0);
-        ptls_buffer_dispose(&tp_buf);
-    }
 }
 
 static size_t decode_packet_once(quicly_context_t *ctx, const uint8_t *bytes, size_t len)
@@ -1494,7 +1429,72 @@ static void test_grease_quic_bit(void)
     ctx.transport_params.grease_quic_bit = 1;
     ok(decode_packet_once(&ctx, initial_bit_zero, sizeof(initial_bit_zero)) == sizeof(initial_bit_zero));
     ok(decode_packet_once(&ctx, short_bit_zero, sizeof(short_bit_zero)) == sizeof(short_bit_zero));
+}
 
+static void test_version_information_transport_parameter(void)
+{
+    quicly_transport_parameters_t decoded;
+    /* unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list */
+    ptls_buffer_t tp_buf;
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(encode_version_information_for_test(&tp_buf, 20) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 21);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
+                                              zero_version_bytes + sizeof(zero_version_bytes)) ==
+       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
+
+    /* clients advertise only the chosen version, because compatible first-flight conversion is not implemented */
+    quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.num_available_versions == 1);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    size_t num_supported_versions = 0;
+    while (quicly_supported_versions[num_supported_versions] != 0)
+        ++num_supported_versions;
+    ok(decoded.version_information.num_available_versions == num_supported_versions);
+    for (size_t i = 0; i != num_supported_versions; ++i)
+        ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
+    ok(decoded.version_information.available_versions[num_supported_versions] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    /* the server advertises deployment policy, which can intentionally be narrower than transport support */
+    static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 1);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    /* a server can advertise an empty Fully Deployed Versions list during version-removal staging */
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 0);
+    ok(decoded.version_information.available_versions[0] == 0);
+    ptls_buffer_dispose(&tp_buf);
 }
 
 size_t decode_packets(quicly_decoded_packet_t *decoded, struct iovec *raw, size_t cnt)
@@ -4877,7 +4877,7 @@ static void test_amplification_blocked_handshake_timeout(void)
     quic_ctx.handshake_timeout_rtt_multiplier = orig_handshake_timeout_rtt_multiplier;
 }
 
-/* Receive a fresh copy: header removal and payload decryption mutate the packet buffer. */
+/* receive a fresh copy: header removal and payload decryption mutate the packet buffer */
 static quicly_error_t receive_handshake_copy(quicly_conn_t *conn, struct sockaddr *dest, struct sockaddr *src,
                                              quicly_decoded_packet_t *packet, int corrupt)
 {
@@ -4904,7 +4904,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
                                                              ptls_iovec_init("migration", 9));
         assert(ctx.cid_encryptor != NULL);
     }
-    /* decode_packets uses the global test context to decode encrypted CIDs. */
+    /* decode_packets uses the global test context to decode encrypted CIDs */
     quic_ctx.cid_encryptor = ctx.cid_encryptor;
     struct sockaddr_in server1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001), .sin_port = htons(443)},
                        server2 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(444)},
@@ -4925,7 +4925,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
     ok(count != 0);
     num_packets = decode_packets(packets, datagrams, count);
     ok(num_packets == 1);
-    /* Simulate sending the same Initial to a second server address, as in noq's bootstrap use case. */
+    /* simulate sending the same Initial to a second server address */
     ok(quicly_accept(&server, &ctx, server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
 
     count = PTLS_ELEMENTSOF(datagrams);
@@ -4952,8 +4952,9 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
             ok(receive_handshake_copy(client, (void *)&client1, other, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
             ok(compare_socket_address(&get_path(client, 0)->address.remote.sa, server_addr) == 0);
         }
-        /* Replaying an Initial at a different tuple must not move the connection back. */
-        if ((directions & 1) && ((packets[i].octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_INITIAL) {
+        /* replaying an Initial at a different tuple must not move the connection back */
+        if ((directions & 1) &&
+            ((packets[i].octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_INITIAL) {
             ok(receive_handshake_copy(client, (void *)&client1, (void *)&server1, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
             ok(compare_socket_address(&get_path(client, 0)->address.remote.sa, server_addr) == 0);
         }
@@ -4984,7 +4985,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
             ((packets[i].octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK) == QUICLY_PACKET_TYPE_HANDSHAKE) {
             saw_handshake = 1;
             ok(server->handshake_address_locked);
-            /* A second change is rejected even though the configuration remains enabled. */
+            /* a second change is rejected even though the configuration remains enabled */
             struct sockaddr *other = (void *)((directions & 2) ? &client1 : &client2);
             ok(!quicly_is_destination(server, server_addr, other, &packets[i]));
             ok(receive_handshake_copy(server, server_addr, other, &packets[i], 0) == QUICLY_ERROR_PACKET_IGNORED);
@@ -5028,12 +5029,12 @@ static void test_handshake_migration_amplification(void)
     ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
     ok(decode_packets(packets, datagrams, count) == 1);
     ok(quicly_accept(&server, &ctx, (void *)&server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
-    /* Model address validation obtained from a token on the original tuple. */
+    /* model address validation obtained from a token on the original tuple */
     server->super.remote.address_validation.validated = 1;
     count = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(server, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
     ok(count != 0);
-    /* Drop the server response and retransmit the client's Initial from a new tuple. */
+    /* drop the server response and retransmit the client's Initial from a new tuple */
     quic_now = quicly_get_first_timeout(client);
     count = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
@@ -5056,8 +5057,9 @@ static void test_handshake_migration_amplification(void)
         ok(!server->handshake_address_locked);
         ok(compare_socket_address(&get_path(server, 0)->address.remote.sa, (void *)&client2) == 0);
         if (i == 0)
-            ok(calc_amplification_limit_allowance(server, get_path(server, 0)) == packets[i].datagram_size * ctx.pre_validation_amplification_limit);
-        /* Failed and duplicate packets on the previous tuple cannot roll back selection or add amplification credit. */
+            ok(calc_amplification_limit_allowance(server, get_path(server, 0)) ==
+               packets[i].datagram_size * ctx.pre_validation_amplification_limit);
+        /* failed and duplicate packets on the previous tuple cannot roll back selection or add amplification credit */
         uint64_t allowance = calc_amplification_limit_allowance(server, get_path(server, 0));
         ok(receive_handshake_copy(server, (void *)&server_addr, (void *)&client1, &packets[i], 1) == QUICLY_ERROR_PACKET_IGNORED);
         ok(calc_amplification_limit_allowance(server, get_path(server, 0)) == allowance);
@@ -6517,8 +6519,9 @@ static void test_version_negotiation(void)
     ok(vn_conn->created_at == vn_conn->stash.now);
     ok(vn_conn->version_negotiation.handshake_packets_sent_at_start == quic_ctx.max_initial_handshake_packets);
     ok(vn_conn->path_spaces[0]->recovery->loss.rtt.smoothed == get_egress_context(vn_conn)->loss.default_initial_rtt);
-    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd == quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets,
-                                                              vn_conn->super.ctx->transport_params.max_udp_payload_size));
+    ok(vn_conn->path_spaces[0]->recovery->cc.cwnd ==
+       quicly_cc_calc_initial_cwnd(get_egress_context(vn_conn)->cc.initcwnd_packets,
+                                   vn_conn->super.ctx->transport_params.max_udp_payload_size));
     ok(vn_conn->path_spaces[0]->recovery->loss.alarm_at == INT64_MAX);
     ok(vn_conn->path_spaces[0]->recovery->packet_number == 0);
     ok(vn_conn->egress.max_data.permitted == 0);
@@ -6656,8 +6659,8 @@ static void test_version_negotiation(void)
 
     /* A server requires the client's Chosen Version to occur in the client's Available Versions. */
     ptls_iovec_t remote_cid = ptls_iovec_init("", 0);
-    ok(create_connection(&server, &quic_ctx, QUICLY_PROTOCOL_VERSION_1, NULL, &fake_address.sa, NULL, &remote_cid,
-                         new_master_id(), NULL, NULL) == 0);
+    ok(create_connection(&server, &quic_ctx, QUICLY_PROTOCOL_VERSION_1, NULL, &fake_address.sa, NULL, &remote_cid, new_master_id(),
+                         NULL, NULL) == 0);
     ok(server != NULL);
     unlock_now(server);
     ok(!quicly_is_client(server));
@@ -6678,6 +6681,7 @@ static void test_version_negotiation(void)
     subtest("restart-idle-timeout", test_version_negotiation_restart, 0);
     subtest("restart-reset-streams", test_version_negotiation_restart, 1);
     subtest("original-version-downgrade", test_version_negotiation_original_version_downgrade);
+    subtest("version-information-tp", test_version_information_transport_parameter);
 }
 
 static void test_egress_udp_ceiling(void)
@@ -7399,6 +7403,257 @@ static void test_pmtud_partial_stream_blackhole(void)
     quic_ctx = saved_ctx;
 }
 
+static size_t pmtud_dgram_payload_len(quicly_conn_t *conn, size_t udp_payload_size)
+{
+    /* short header, DCID, packet number, tag, and 3-byte DATAGRAM frame header */
+    return udp_payload_size - 1 - get_dcid(conn, 0)->len - QUICLY_SEND_PN_SIZE - QUICLY_AEAD_TAG_SIZE - 3;
+}
+
+static void test_pmtud_submtu_random_loss(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+    size_t dropped = 0;
+
+    /* scattered losses of sub-MTU datagrams with intervening same-size ACKs must not trigger fallback */
+    for (size_t i = 0; i != 6; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        dropped += transmit_with_mtu(client, server, 1200);
+        quic_now += 10;
+        quicly_send_datagram_frames(client, &small, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        ok(ps->recovery->pmtud.current_mtu == 1432);
+        ok(ps->recovery->pmtud.lost_datagrams == 1);
+
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+        ok(ps->recovery->pmtud.current_mtu == 1432);
+        ok(ps->recovery->pmtud.lost_datagrams == 0);
+    }
+    ok(dropped == 6);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->max_udp_payload_size == 1432);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_submtu_burst_loss(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+
+    /* 3-packet sub-MTU burst drop followed by 3 same-size packets ACKed in the same ACK frame must be refuted */
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1200) == 1);
+    }
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1432) == 0);
+    }
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    /* 3-packet sub-MTU burst drop in one flight followed only by small packets must count as at most one flight */
+    for (size_t i = 0; i != 3; ++i) {
+        quicly_send_datagram_frames(client, &submtu, 1);
+        ok(transmit_with_mtu(client, server, 1200) == 1);
+    }
+    ptls_iovec_t smalls[3] = {small, small, small};
+    quicly_send_datagram_frames(client, smalls, 3);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+
+    /* a subsequent same-size ACK clears the single-flight loss */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    /* a GSO-padded full-MTU loss (1432 B) is not cleared by a smaller sub-MTU ACK (1400 B), only by >= 1432 B */
+    ptls_iovec_t gso_pair[2] = {submtu, submtu};
+    quicly_send_datagram_frames(client, gso_pair, 2);
+    ok(transmit_with_mtu(client, server, 1200) == 2);
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ok(ps->recovery->pmtud.blackhole_min_lost_size == 1432);
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ptls_iovec_t fullmtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1432));
+    quicly_send_datagram_frames(client, &fullmtu, 1);
+    ok(transmit_with_mtu(client, server, 1432) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_intermediate_mtu_blackhole(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t large = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t medium = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1250));
+    size_t dropped = 0;
+
+    /* path MTU drops to 1300; ACKs of 1250 B datagrams (> 1200) must not mask blackholed 1400 B datagrams */
+    for (size_t i = 0; i != 30 && ps->recovery->pmtud.current_mtu > 1200; ++i) {
+        quicly_send_datagram_frames(client, &large, 1);
+        dropped += transmit_with_mtu(client, server, 1300);
+        quic_now += 10;
+        quicly_send_datagram_frames(client, &medium, 1);
+        ok(transmit_with_mtu(client, server, 1300) == 0);
+        quic_now += 30;
+        transmit_with_mtu(server, client, UINT16_MAX);
+    }
+    ok(dropped >= 3);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->max_udp_payload_size == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
+static void test_pmtud_stale_ack_no_reset(void)
+{
+    static quicly_receive_datagram_frame_t receiver = {pmtud_receive_datagram};
+    quicly_context_t saved_ctx = quic_ctx;
+    quic_ctx.egress[0].enable_pmtud = 1;
+    quic_ctx.initial_egress_max_udp_payload_size = 1432;
+    quic_ctx.transport_params.max_datagram_frame_size = UINT16_MAX;
+    quic_ctx.receive_datagram_frame = &receiver;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_path_space_t *ps = client->path_spaces[0];
+    reset_pmtud_search(client, ps, 1432, quic_now + 600 * 1000);
+    reset_pmtud_search(server, server->path_spaces[0], 1432, quic_now + 600 * 1000);
+    ps->recovery->pmtud.state = server->path_spaces[0]->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
+
+    char data[1500] = {0};
+    ptls_iovec_t submtu = ptls_iovec_init(data, pmtud_dgram_payload_len(client, 1400));
+    ptls_iovec_t small = ptls_iovec_init(data, 1);
+
+    /* capture an older 1400 B datagram to deliver late after a newer 1400 B loss */
+    quicly_address_t destaddr, srcaddr;
+    struct iovec delayed_dgram[4];
+    uint8_t delayed_buf[8192];
+    size_t num_delayed = PTLS_ELEMENTSOF(delayed_dgram);
+    uint64_t delayed_pn = ps->recovery->packet_number;
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(quicly_send(client, &destaddr, &srcaddr, delayed_dgram, &num_delayed, delayed_buf, sizeof(delayed_buf)) == 0);
+    ok(num_delayed == 1);
+
+    /* flight 1: detect loss of the delayed datagram via a small datagram ACK */
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 1);
+    ok(ps->recovery->pmtud.blackhole_last_lost_pn == delayed_pn);
+
+    /* flight 2: drop a newer 1400 B datagram so blackhole_last_lost_pn > delayed_pn */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 1);
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 2);
+    ok(ps->recovery->pmtud.blackhole_last_lost_pn > delayed_pn);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+
+    /* now deliver the delayed older 1400 B datagram and its ACK; it must not clear the newer loss */
+    quicly_decoded_packet_t decoded[4];
+    size_t num_packets = decode_packets(decoded, delayed_dgram, 1);
+    for (size_t i = 0; i != num_packets; ++i)
+        ok(quicly_receive(server, NULL, &fake_address.sa, decoded + i) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.lost_datagrams == 2);
+    ok(ps->recovery->pmtud.current_mtu == 1432);
+
+    /* one more dropped flight completes blackhole detection */
+    quicly_send_datagram_frames(client, &submtu, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 1);
+    quic_now += 10;
+    quicly_send_datagram_frames(client, &small, 1);
+    ok(transmit_with_mtu(client, server, 1200) == 0);
+    quic_now += 30;
+    transmit_with_mtu(server, client, UINT16_MAX);
+    ok(ps->recovery->pmtud.current_mtu == 1200);
+    ok(ps->recovery->pmtud.lost_datagrams == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx = saved_ctx;
+}
+
 #if QUICLY_HAVE_FLEXICAST
 static void test_flexicast_replacement_path(void)
 {
@@ -7693,6 +7948,10 @@ int main(int argc, char **argv)
     subtest("pmtud-mixed-size-blackhole", test_pmtud_mixed_size_blackhole);
     subtest("pmtud-below-max-blackhole", test_pmtud_below_max_blackhole);
     subtest("pmtud-partial-stream-blackhole", test_pmtud_partial_stream_blackhole);
+    subtest("pmtud-submtu-random-loss", test_pmtud_submtu_random_loss);
+    subtest("pmtud-submtu-burst-loss", test_pmtud_submtu_burst_loss);
+    subtest("pmtud-intermediate-mtu-blackhole", test_pmtud_intermediate_mtu_blackhole);
+    subtest("pmtud-stale-ack-no-reset", test_pmtud_stale_ack_no_reset);
 
     subtest("multipath-negotiation", test_multipath_negotiation);
     subtest("multipath-lazy-recovery", test_multipath_lazy_recovery);
