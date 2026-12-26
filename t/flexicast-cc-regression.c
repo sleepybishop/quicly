@@ -1736,6 +1736,15 @@ static void test_direct_rtt_feedback(void)
     fb.latest_rtt_msec = 20;
     fb.now++;
     quicly_flexicast_cc_on_feedback(cc, &fb);
+    /* re-entering high RTT inside feedback_timeout_msec must not cut again */
+    ok(cc->output.rate_bytes_per_second == rate && cc->output.reason == QUICLY_FLEXICAST_CC_REASON_RTT);
+    fb.latest_rtt_msec = 10;
+    fb.now += cfg.feedback_timeout_msec;
+    quicly_flexicast_cc_on_feedback(cc, &fb);
+    rate = cc->output.rate_bytes_per_second;
+    fb.latest_rtt_msec = 20;
+    fb.now++;
+    quicly_flexicast_cc_on_feedback(cc, &fb);
     ok(cc->output.rate_bytes_per_second == rate / 10 * 7 + rate % 10 * 7 / 10);
     /* A legacy loss-only producer supplies no RTT observation. */
     fb.rtt_sample_status = QUICLY_FLEXICAST_RTT_UNSPECIFIED;
@@ -1755,7 +1764,7 @@ static void test_direct_rtt_feedback(void)
         fb.latest_rtt_msec = 10;
         fb.ecn_ce_count = !loss;
         fb.lost_packets = loss;
-        fb.now++;
+        fb.now += cfg.feedback_timeout_msec;
         quicly_flexicast_cc_on_feedback(cc, &fb);
         rate = cc->output.rate_bytes_per_second;
         fb.ecn_ce_count = fb.lost_packets = 0;
@@ -1764,6 +1773,54 @@ static void test_direct_rtt_feedback(void)
         quicly_flexicast_cc_on_feedback(cc, &fb);
         ok(cc->output.rate_bytes_per_second == rate / 10 * 7 + rate % 10 * 7 / 10);
     }
+    quicly_flexicast_cc_free_multicast(cc);
+}
+
+static void test_rtt_reduction_cooldown(void)
+{
+    quicly_flexicast_cc_config_t cfg = regression_config();
+    cfg.startup_rate_bytes_per_second = 1024 * 1024;
+    cfg.maximum_rate_bytes_per_second = 1024 * 1024;
+    cfg.feedback_timeout_msec = 1000;
+    quicly_flexicast_cc_t *cc = quicly_flexicast_cc_new_multicast(&cfg, 0);
+    ok(cc != NULL);
+    for (uint64_t id = 1; id <= 8; ++id)
+        ok(quicly_flexicast_cc_on_member_added(cc, id, 0) == 0);
+    /* establish a 1 ms minimum RTT baseline across all 8 receivers */
+    quicly_flexicast_feedback_t fb = {.acked_packets = 1,
+                                      .acked_bytes = 1200,
+                                      .minimum_rtt_msec = 1,
+                                      .latest_rtt_msec = 1,
+                                      .smoothed_rtt_msec = 1,
+                                      .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH,
+                                      .now = 100};
+    for (uint64_t id = 1; id <= 8; ++id) {
+        fb.member_id = id;
+        quicly_flexicast_cc_on_feedback(cc, &fb);
+    }
+    /* repeated 1 ms <-> 7 ms oscillation within 1000 ms must reduce at most once */
+    fb.member_id = 3;
+    uint64_t first_cut_rate = 0;
+    for (int step = 0; step != 10; ++step) {
+        fb.now += 33;
+        fb.latest_rtt_msec = (step % 2 == 0) ? 7 : 1;
+        fb.smoothed_rtt_msec = fb.latest_rtt_msec;
+        quicly_flexicast_cc_on_feedback(cc, &fb);
+        if (step == 0)
+            first_cut_rate = cc->output.rate_bytes_per_second;
+        else
+            ok(cc->output.rate_bytes_per_second >= first_cut_rate);
+    }
+    ok(first_cut_rate == (1024 * 1024) / 10 * 7 + (1024 * 1024) % 10 * 7 / 10);
+    /* after feedback_timeout_msec elapses, a fresh high-RTT episode cuts again */
+    fb.now += cfg.feedback_timeout_msec;
+    fb.latest_rtt_msec = fb.smoothed_rtt_msec = 1;
+    quicly_flexicast_cc_on_feedback(cc, &fb);
+    uint64_t before_second_cut = cc->output.rate_bytes_per_second;
+    fb.now += 10;
+    fb.latest_rtt_msec = fb.smoothed_rtt_msec = 7;
+    quicly_flexicast_cc_on_feedback(cc, &fb);
+    ok(cc->output.rate_bytes_per_second == before_second_cut / 10 * 7 + before_second_cut % 10 * 7 / 10);
     quicly_flexicast_cc_free_multicast(cc);
 }
 
@@ -1848,6 +1905,7 @@ void test_flexicast_cc_regressions(void)
     subtest("zero-rtt-direct-feedback", test_zero_rtt_direct_feedback);
     subtest("combined-rtt-feedback", test_combined_rtt_feedback);
     subtest("direct-rtt-feedback", test_direct_rtt_feedback);
+    subtest("rtt-reduction-cooldown", test_rtt_reduction_cooldown);
     subtest("reactivated-evicted-clock", test_reactivated_evicted_clock);
     subtest("delayed-group-report-cursor-bound", test_delayed_group_report_cursor_bound);
     subtest("provisional-probe-recovery", test_provisional_probe_recovery);
