@@ -15,7 +15,8 @@ enum { GROUP_CLOCK_RING, GROUP_CLOCK_CACHED };
 typedef struct st_multicast_member_t {
     uint64_t id, rate, growth_remainder, next_unacked_pn, last_feedback_epoch;
     /* A positive explicit time overrides the group time, even after the latter leaves the ring. */
-    int64_t explicit_sent_at, cached_group_sent_at, last_feedback, last_timeout_probe, last_loss_reduction, last_ecn_reduction;
+    int64_t explicit_sent_at, cached_group_sent_at, last_feedback, last_timeout_probe, last_loss_reduction, last_ecn_reduction,
+        last_rtt_reduction;
     int64_t first_probe_cutoff; /* send cutoff for the older of two pending probes */
     uint32_t minimum_rtt, smoothed_rtt, unanswered_feedback_probes, inactive_prev, inactive_next;
     uint8_t has_minimum_rtt, has_smoothed_rtt, rtt_congested;
@@ -411,6 +412,7 @@ static multicast_member_t *add_member(multicast_state_t *state, uint64_t id, int
         .last_timeout_probe = now,
         .last_loss_reduction = INT64_MIN,
         .last_ecn_reduction = INT64_MIN,
+        .last_rtt_reduction = INT64_MIN,
         .inactive_prev = MULTICAST_NO_SLOT,
         .inactive_next = MULTICAST_NO_SLOT,
         .heap_pos = {slot, slot, slot},
@@ -508,7 +510,7 @@ static void multicast_on_epoch_reset(quicly_flexicast_cc_t *cc, int64_t now)
         multicast_member_t *m = state->members + i;
         m->growth_remainder = m->next_unacked_pn = m->last_feedback_epoch = 0;
         clear_member_clocks(m);
-        m->last_loss_reduction = m->last_ecn_reduction = INT64_MIN;
+        m->last_loss_reduction = m->last_ecn_reduction = m->last_rtt_reduction = INT64_MIN;
         m->last_feedback = m->last_timeout_probe = now;
         m->rtt_congested = 0;
         m->unanswered_feedback_probes = 0;
@@ -758,9 +760,10 @@ static void multicast_on_feedback(quicly_flexicast_cc_t *cc, const quicly_flexic
         }
         reason |= QUICLY_FLEXICAST_CC_REASON_LOSS;
     } else if (high_rtt) {
-        if (entering_high_rtt) {
+        if (entering_high_rtt && reduction_epoch_ready(state, m->last_rtt_reduction, fb->now)) {
             m->rate = scale_rate(m->rate, 7, 10);
             m->growth_remainder = 0;
+            m->last_rtt_reduction = fb->now;
         }
         reason |= QUICLY_FLEXICAST_CC_REASON_RTT;
     } else if (fb->acked_packets != 0 && !m->rtt_congested) {

@@ -391,8 +391,7 @@ static void test_flexicast_control_queue(void)
     uint64_t old_state_id = old_state->id;
     old_state->generation = 1;
     old_state->sender = QUICLY_SENDER_STATE_UNACKED;
-    quicly_flexicast_state_frame_t newer_state = {
-        .flow_id = state.flow_id, .sequence = 1, .action = QUICLY_FLEXICAST_STATE_LEAVE};
+    quicly_flexicast_state_frame_t newer_state = {.flow_id = state.flow_id, .sequence = 1, .action = QUICLY_FLEXICAST_STATE_LEAVE};
     ok(quicly_flexicast_send_state(&conn, &newer_state) == 0);
     ok(conn.egress.flexicast_control->count == 1 && conn.egress.flexicast_control->head->id != old_state_id);
     quicly_sent_t lost_old_state = {.data.flexicast_control = {.id = old_state_id, .generation = 1}};
@@ -1372,6 +1371,69 @@ static void test_transport_parameters(void)
     ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
     ok(decoded.grease_quic_bit == 1);
     ptls_buffer_dispose(&tp_buf);
+
+    /* Unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list. The wire
+     * count is retained separately for validation of an explicitly empty Available Versions list. */
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(encode_version_information_for_test(&tp_buf, 20) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 21);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
+                                              zero_version_bytes + sizeof(zero_version_bytes)) ==
+       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
+
+    /* Clients advertise only the chosen version, because compatible first-flight conversion is not implemented. */
+    encode_params = quicly_spec_context.transport_params;
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.num_available_versions == 1);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    size_t num_supported_versions = 0;
+    while (quicly_supported_versions[num_supported_versions] != 0)
+        ++num_supported_versions;
+    ok(decoded.version_information.num_available_versions == num_supported_versions);
+    for (size_t i = 0; i != num_supported_versions; ++i)
+        ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
+    ok(decoded.version_information.available_versions[num_supported_versions] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    /* The server advertises deployment policy, which can intentionally be narrower than transport support and need not contain
+     * the Chosen Version. */
+    static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 1);
+    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
+    ok(decoded.version_information.available_versions[1] == 0);
+    ptls_buffer_dispose(&tp_buf);
+
+    /* A server can advertise an empty Fully Deployed Versions list during version-removal staging. */
+    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
+    ptls_buffer_init(&tp_buf, "", 0);
+    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
+    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
+    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
+    ok(decoded.version_information.num_available_versions == 0);
+    ok(decoded.version_information.available_versions[0] == 0);
+    ptls_buffer_dispose(&tp_buf);
 }
 
 static size_t decode_packet_once(quicly_context_t *ctx, const uint8_t *bytes, size_t len)
@@ -1429,72 +1491,6 @@ static void test_grease_quic_bit(void)
     ctx.transport_params.grease_quic_bit = 1;
     ok(decode_packet_once(&ctx, initial_bit_zero, sizeof(initial_bit_zero)) == sizeof(initial_bit_zero));
     ok(decode_packet_once(&ctx, short_bit_zero, sizeof(short_bit_zero)) == sizeof(short_bit_zero));
-}
-
-static void test_version_information_transport_parameter(void)
-{
-    quicly_transport_parameters_t decoded;
-    /* unknown and reserved versions do not crowd a later locally-supported version out of the bounded decoded list */
-    ptls_buffer_t tp_buf;
-    ptls_buffer_init(&tp_buf, "", 0);
-    ok(encode_version_information_for_test(&tp_buf, 20) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 21);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&tp_buf);
-
-    static const uint8_t zero_version_bytes[] = {0x11, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_version_bytes,
-                                              zero_version_bytes + sizeof(zero_version_bytes)) ==
-       QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER);
-
-    /* clients advertise only the chosen version, because compatible first-flight conversion is not implemented */
-    quicly_transport_parameters_t encode_params = quicly_spec_context.transport_params;
-    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 0, NULL) == 0);
-    ptls_buffer_init(&tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    ok(decoded.version_information.num_available_versions == 1);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&tp_buf);
-
-    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, quicly_supported_versions) == 0);
-    ptls_buffer_init(&tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    size_t num_supported_versions = 0;
-    while (quicly_supported_versions[num_supported_versions] != 0)
-        ++num_supported_versions;
-    ok(decoded.version_information.num_available_versions == num_supported_versions);
-    for (size_t i = 0; i != num_supported_versions; ++i)
-        ok(decoded.version_information.available_versions[i] == quicly_supported_versions[i]);
-    ok(decoded.version_information.available_versions[num_supported_versions] == 0);
-    ptls_buffer_dispose(&tp_buf);
-
-    /* the server advertises deployment policy, which can intentionally be narrower than transport support */
-    static const uint32_t fully_deployed_versions[] = {QUICLY_PROTOCOL_VERSION_DRAFT29, 0};
-    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, fully_deployed_versions) == 0);
-    ptls_buffer_init(&tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 1);
-    ok(decoded.version_information.available_versions[0] == QUICLY_PROTOCOL_VERSION_DRAFT29);
-    ok(decoded.version_information.available_versions[1] == 0);
-    ptls_buffer_dispose(&tp_buf);
-
-    /* a server can advertise an empty Fully Deployed Versions list during version-removal staging */
-    ok(set_version_information(&encode_params, QUICLY_PROTOCOL_VERSION_1, 1, NULL) == 0);
-    ptls_buffer_init(&tp_buf, "", 0);
-    ok(quicly_encode_transport_parameter_list(&tp_buf, &encode_params, NULL, NULL, NULL, NULL, 0) == 0);
-    ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, tp_buf.base, tp_buf.base + tp_buf.off) == 0);
-    ok(decoded.version_information.chosen_version == QUICLY_PROTOCOL_VERSION_1);
-    ok(decoded.version_information.num_available_versions == 0);
-    ok(decoded.version_information.available_versions[0] == 0);
-    ptls_buffer_dispose(&tp_buf);
 }
 
 size_t decode_packets(quicly_decoded_packet_t *decoded, struct iovec *raw, size_t cnt)
@@ -4877,7 +4873,7 @@ static void test_amplification_blocked_handshake_timeout(void)
     quic_ctx.handshake_timeout_rtt_multiplier = orig_handshake_timeout_rtt_multiplier;
 }
 
-/* receive a fresh copy: header removal and payload decryption mutate the packet buffer */
+/* Receive a fresh copy: header removal and payload decryption mutate the packet buffer. */
 static quicly_error_t receive_handshake_copy(quicly_conn_t *conn, struct sockaddr *dest, struct sockaddr *src,
                                              quicly_decoded_packet_t *packet, int corrupt)
 {
@@ -4904,7 +4900,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
                                                              ptls_iovec_init("migration", 9));
         assert(ctx.cid_encryptor != NULL);
     }
-    /* decode_packets uses the global test context to decode encrypted CIDs */
+    /* decode_packets uses the global test context to decode encrypted CIDs. */
     quic_ctx.cid_encryptor = ctx.cid_encryptor;
     struct sockaddr_in server1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001), .sin_port = htons(443)},
                        server2 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(444)},
@@ -4925,7 +4921,7 @@ static void do_test_configurable_handshake_migration(int directions, int enabled
     ok(count != 0);
     num_packets = decode_packets(packets, datagrams, count);
     ok(num_packets == 1);
-    /* simulate sending the same Initial to a second server address */
+    /* Simulate sending the same Initial to a second server address, as in noq's bootstrap use case. */
     ok(quicly_accept(&server, &ctx, server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
 
     count = PTLS_ELEMENTSOF(datagrams);
@@ -5029,12 +5025,12 @@ static void test_handshake_migration_amplification(void)
     ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
     ok(decode_packets(packets, datagrams, count) == 1);
     ok(quicly_accept(&server, &ctx, (void *)&server_addr, (void *)&client1, packets, NULL, new_master_id(), NULL, NULL) == 0);
-    /* model address validation obtained from a token on the original tuple */
+    /* Model address validation obtained from a token on the original tuple. */
     server->super.remote.address_validation.validated = 1;
     count = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(server, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
     ok(count != 0);
-    /* drop the server response and retransmit the client's Initial from a new tuple */
+    /* Drop the server response and retransmit the client's Initial from a new tuple. */
     quic_now = quicly_get_first_timeout(client);
     count = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(client, &dest, &src, datagrams, &count, buf, sizeof(buf)) == 0);
@@ -5092,8 +5088,8 @@ static void test_migration_during_handshake(void)
 }
 
 /**
- * Calls `quicly_send` once, and delivers the datagrams being built to `dst` as being sent from `from`, unless `dst` is NULL. Returns
- * the number of datagrams, along with the destination address and the size of each datagram.
+ * Calls `quicly_send` once, and delivers the datagrams being built to `dst` as being sent from `from`, unless `dst` is NULL.
+ * Returns the number of datagrams, along with the destination address and the size of each datagram.
  */
 static size_t transmit_from(quicly_conn_t *src, quicly_conn_t *dst, struct sockaddr *from, quicly_address_t *destaddr,
                             size_t *sizes)
@@ -5126,8 +5122,8 @@ static void client_send_one_byte(quicly_conn_t *client)
 }
 
 /**
- * A peer that sends a small datagram from a spoofed address cannot make the server send more than `pre_validation_amplification_limit`
- * times the amount to that address, throughout all the attempts of path validation.
+ * A peer that sends a small datagram from a spoofed address cannot make the server send more than
+ * `pre_validation_amplification_limit` times the amount to that address, throughout all the attempts of path validation.
  */
 static void test_path_validation_spoofed(void)
 {
@@ -6330,7 +6326,9 @@ static void test_version_negotiation_restart(int reset_streams)
     static const uint32_t versions[] = {QUICLY_PROTOCOL_VERSION_1, 0};
     size_t len = quicly_send_version_negotiation(
         &ctx, ptls_iovec_init(client->super.local.long_header_src_cid.cid, client->super.local.long_header_src_cid.len),
-        ptls_iovec_init(client->path_spaces[0]->remote_cid_set.cids[0].cid.cid, client->path_spaces[0]->remote_cid_set.cids[0].cid.len), versions, buf);
+        ptls_iovec_init(client->path_spaces[0]->remote_cid_set.cids[0].cid.cid,
+                        client->path_spaces[0]->remote_cid_set.cids[0].cid.len),
+        versions, buf);
     size_t off = 0;
     ok(quicly_decode_packet(&ctx, decoded, buf, len, &off) == len);
     ok(quicly_receive(client, NULL, &fake_address.sa, decoded) == 0);
@@ -6401,8 +6399,9 @@ static void test_version_negotiation_original_version_downgrade(void)
     /* inject spoofed VN offering only draft-29 while original version is v1 */
     size_t len = quicly_send_version_negotiation(
         &ctx, ptls_iovec_init(client->super.local.long_header_src_cid.cid, client->super.local.long_header_src_cid.len),
-        ptls_iovec_init(client->path_spaces[0]->remote_cid_set.cids[0].cid.cid, client->path_spaces[0]->remote_cid_set.cids[0].cid.len), vn_versions,
-        buf);
+        ptls_iovec_init(client->path_spaces[0]->remote_cid_set.cids[0].cid.cid,
+                        client->path_spaces[0]->remote_cid_set.cids[0].cid.len),
+        vn_versions, buf);
     size_t off = 0;
     ok(quicly_decode_packet(&ctx, decoded, buf, len, &off) == len);
     ok(quicly_receive(client, NULL, &fake_address.sa, decoded) == 0);
@@ -6451,8 +6450,8 @@ static void test_version_negotiation(void)
     vn_packet.octets = ptls_iovec_init(vn_versions, sizeof(vn_versions));
     vn_packet.cid.dest.encrypted =
         ptls_iovec_init(vn_conn->super.local.long_header_src_cid.cid, vn_conn->super.local.long_header_src_cid.len);
-    vn_packet.cid.src =
-        ptls_iovec_init(vn_conn->path_spaces[0]->remote_cid_set.cids[0].cid.cid, vn_conn->path_spaces[0]->remote_cid_set.cids[0].cid.len);
+    vn_packet.cid.src = ptls_iovec_init(vn_conn->path_spaces[0]->remote_cid_set.cids[0].cid.cid,
+                                        vn_conn->path_spaces[0]->remote_cid_set.cids[0].cid.len);
     lock_now(vn_conn, 0);
 
     /* Both connection IDs must echo the client's Initial. */
@@ -6681,7 +6680,6 @@ static void test_version_negotiation(void)
     subtest("restart-idle-timeout", test_version_negotiation_restart, 0);
     subtest("restart-reset-streams", test_version_negotiation_restart, 1);
     subtest("original-version-downgrade", test_version_negotiation_original_version_downgrade);
-    subtest("version-information-tp", test_version_information_transport_parameter);
 }
 
 static void test_egress_udp_ceiling(void)
@@ -6708,7 +6706,7 @@ static void test_egress_udp_ceiling(void)
         ok(ps->recovery->pmtud.lower_bound == 1200);
         ok(ps->recovery->pmtud.upper_bound == 1200);
         ok(quicly_set_max_udp_payload_size(client, 1400) == 0);
-        ok(ps->recovery->pmtud.upper_bound == 1300); /* the context ceiling still applies */
+        ok(ps->recovery->pmtud.upper_bound == 1300);    /* the context ceiling still applies */
         ok(ps->recovery->max_udp_payload_size == 1200); /* raising a ceiling does not validate a larger MTU */
         ok(quicly_set_max_udp_payload_size(client, 0) == 0);
         ok(ps->recovery->pmtud.upper_bound == 1300);
@@ -6724,8 +6722,8 @@ static void test_egress_udp_ceiling(void)
 
     quic_ctx.egress[0].max_udp_payload_size = 1199;
     quicly_conn_t *client = NULL;
-    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0),
-                      NULL, NULL, NULL) != 0);
+    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) != 0);
     ok(client == NULL);
     quic_ctx = saved_ctx;
 }

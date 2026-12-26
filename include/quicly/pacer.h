@@ -117,16 +117,24 @@ static inline uint64_t quicly_pacer_get_window_with_burst_limit(quicly_pacer_t *
     if (burst_window < bytes_per_msec)
         burst_window = bytes_per_msec;
 
-    /* deduct the bytes allowed since the last update, saturating if the elapsed time is large */
-    uint64_t elapsed = (uint64_t)now - (uint64_t)pacer->at;
-    uint64_t delta = elapsed > UINT64_MAX / bytes_per_msec ? UINT64_MAX : elapsed * bytes_per_msec;
+    /* Additional amount of data that we can send in `now - restricted_at` milliseconds is that difference multiplied by
+     * `bytes_per_msec`. Adjust `bytes_sent` by that amount before setting `restricted_at` to `now`. `uint64_t` is used to store
+     * window and delta so that the multiplication would not overflow assuming that the quiescence period is shorter than 2**32
+     * milliseconds. */
     uint64_t window;
-    if (pacer->at != INT64_MIN && pacer->bytes_sent > delta) {
-        pacer->bytes_sent -= delta;
-        unsigned min_packets = limit_to_one_msec ? 1 : 2;
-        window = burst_window > pacer->bytes_sent ? (burst_window - pacer->bytes_sent + mtu - 1) / mtu : 0;
-        if (window < min_packets)
-            window = min_packets;
+    if (pacer->at != INT64_MIN) {
+        uint64_t elapsed = (uint64_t)now - (uint64_t)pacer->at;
+        uint64_t delta = elapsed > UINT64_MAX / bytes_per_msec ? UINT64_MAX : elapsed * bytes_per_msec;
+        if (pacer->bytes_sent > delta) {
+            pacer->bytes_sent -= delta;
+            unsigned min_packets = limit_to_one_msec ? 1 : 2;
+            window = burst_window > pacer->bytes_sent ? (burst_window - pacer->bytes_sent + mtu - 1) / mtu : 0;
+            if (window < min_packets)
+                window = min_packets;
+        } else {
+            pacer->bytes_sent = 0;
+            window = (burst_window + mtu - 1) / mtu;
+        }
     } else {
         pacer->bytes_sent = 0;
         window = (burst_window + mtu - 1) / mtu;

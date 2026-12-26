@@ -3577,8 +3577,8 @@ static quicly_error_t apply_remote_transport_params(quicly_conn_t *conn)
 
     quicly_version_information_t *vi = &conn->super.remote.transport_params.version_information;
 
-    /* a client that negotiated QUIC v1 through a VN packet treats a missing Version Information parameter as (v1, [v1]); for all
-     * other negotiated versions, authenticated Version Information is mandatory after acting on VN */
+    /* A client that negotiated QUIC v1 through a VN packet treats a missing Version Information parameter as (v1, [v1]). For all
+     * other negotiated versions, authenticated Version Information is mandatory after acting on VN. */
     if (vi->chosen_version == 0 && quicly_is_client(conn) && conn->version_negotiation.received) {
         if (conn->super.version != QUICLY_PROTOCOL_VERSION_1)
             return QUICLY_TRANSPORT_ERROR_VERSION_NEGOTIATION_ERROR;
@@ -3593,12 +3593,12 @@ static quicly_error_t apply_remote_transport_params(quicly_conn_t *conn)
             return QUICLY_TRANSPORT_ERROR_VERSION_NEGOTIATION_ERROR;
 
         if (!quicly_is_client(conn)) {
-            /* a client's Chosen Version is required to occur in its Available Versions */
+            /* A client's Chosen Version is required to occur in its Available Versions. */
             if (!version_information_contains(vi, vi->chosen_version))
                 return QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
         } else if (conn->version_negotiation.received) {
-            /* quicly advertises only the client's Chosen Version until compatible first-flight conversion is implemented; therefore
-             * the equality check above also proves that the server selected a version offered by the client */
+            /* quicly advertises only the client's Chosen Version until compatible first-flight conversion is implemented.
+             * Therefore the equality check above also proves that the server selected a version offered by the client. */
             if (vi->num_available_versions == 0 || version_information_contains(vi, conn->version_negotiation.original) ||
                 select_version_from_server_information(conn, vi, conn->super.version) != conn->super.version)
                 return QUICLY_TRANSPORT_ERROR_VERSION_NEGOTIATION_ERROR;
@@ -4462,13 +4462,12 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
     if ((ret = update_path_sentmap(conn, ps, QUICLY_SENTMAP_EVENT_PTO, ~0u, NULL, 0)) != 0)
         goto Exit;
 
+    /* reset CC before publishing the address swap so allocation failure does not leak the old address */
     uint16_t promoted_mtu = ps->recovery->max_udp_payload_size;
     if (get_egress_context(conn)->enable_pmtud) {
         uint16_t max_allowed = pmtud_max_allowed(conn);
         promoted_mtu = 1200 < max_allowed ? 1200 : max_allowed;
     }
-
-    /* reset CC before publishing the address swap so allocation failure does not leak the old address */
     if (ps->recovery->cc.type == &quicly_cc_type_bbr) {
         quicly_bbr_reset_path(&ps->recovery->cc, &get_egress_context(conn)->cc, promoted_mtu, conn->stash.now);
     } else if (ps->recovery->cc.type->cc_dispose != NULL) {
@@ -4920,8 +4919,8 @@ static int set_version_information(quicly_transport_parameters_t *params, uint32
             vi->available_versions[count++] = *v;
         }
     } else {
-        /* quicly does not implement conversion between compatible first-flight formats yet; advertising only the chosen version
-         * disables compatible version negotiation while retaining authenticated incompatible version negotiation */
+        /* quicly does not implement conversion between compatible first-flight formats yet. Advertising only the chosen version
+         * disables compatible version negotiation while retaining authenticated incompatible version negotiation. */
         vi->available_versions[count++] = version;
     }
     vi->num_available_versions = count;
@@ -5778,8 +5777,8 @@ static quicly_error_t encode_client_transport_params(quicly_conn_t *conn, uint32
     if ((ret = encode_transport_parameter_list(
              tp_buf, local_params, NULL, &conn->path_spaces[0]->local_cid_set.cids[0].cid, NULL, NULL,
              conn->super.ctx->expand_client_hello ? conn->super.ctx->initial_egress_max_udp_payload_size : 0,
-             advertised_min_ack_delay_usec, advertised_max_receive_timestamps_per_ack,
-             advertised_receive_timestamps_exponent)) != 0)
+             advertised_min_ack_delay_usec, advertised_max_receive_timestamps_per_ack, advertised_receive_timestamps_exponent)) !=
+        0)
         return ret;
     ext[0] = (ptls_raw_extension_t){get_transport_parameters_extension_id(version), {tp_buf->base, tp_buf->off}};
     ext[1] = (ptls_raw_extension_t){UINT16_MAX};
@@ -5846,11 +5845,10 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
     ptls_buffer_init(&conn->crypto.transport_params.buf, "", 0);
     {
         quicly_transport_parameters_t local_params;
-        if ((ret = encode_client_transport_params(conn, conn->super.version, &conn->crypto.transport_params.buf,
-                                                  conn->crypto.transport_params.ext, &local_params,
-                                                  &conn->ingress.receive_timestamps.max_per_ack,
-                                                  &conn->ingress.receive_timestamps.exponent,
-                                                  &conn->ingress.ack_frequency.min_delay_usec)) != 0)
+        if ((ret = encode_client_transport_params(
+                 conn, conn->super.version, &conn->crypto.transport_params.buf, conn->crypto.transport_params.ext, &local_params,
+                 &conn->ingress.receive_timestamps.max_per_ack, &conn->ingress.receive_timestamps.exponent,
+                 &conn->ingress.ack_frequency.min_delay_usec)) != 0)
             goto Exit;
         apply_local_multipath_params(conn, &local_params);
     }
@@ -5978,16 +5976,16 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
         if ((ret = set_version_information(&local_params, conn->super.version, 1,
                                            conn->super.ctx->server_fully_deployed_versions)) != 0)
             goto Exit;
-        if ((ret = encode_transport_parameter_list(
-                 &conn->crypto.transport_params.buf, &local_params,
-                 needs_cid_auth(conn) || is_retry(conn) ? &conn->super.original_dcid : NULL,
-                 needs_cid_auth(conn) ? &ps->local_cid_set.cids[0].cid : NULL,
-                 needs_cid_auth(conn) && is_retry(conn) ? &conn->retry_scid : NULL,
-                 conn->super.ctx->cid_encryptor != NULL && ps->local_cid_set.cids[0].cid.len != 0
-                     ? ps->local_cid_set.cids[0].stateless_reset_token
-                     : NULL,
-                 0, &conn->ingress.ack_frequency.min_delay_usec, &conn->ingress.receive_timestamps.max_per_ack,
-                 &conn->ingress.receive_timestamps.exponent)) != 0)
+        if ((ret = encode_transport_parameter_list(&conn->crypto.transport_params.buf, &local_params,
+                                                   needs_cid_auth(conn) || is_retry(conn) ? &conn->super.original_dcid : NULL,
+                                                   needs_cid_auth(conn) ? &ps->local_cid_set.cids[0].cid : NULL,
+                                                   needs_cid_auth(conn) && is_retry(conn) ? &conn->retry_scid : NULL,
+                                                   conn->super.ctx->cid_encryptor != NULL && ps->local_cid_set.cids[0].cid.len != 0
+                                                       ? ps->local_cid_set.cids[0].stateless_reset_token
+                                                       : NULL,
+                                                   0, &conn->ingress.ack_frequency.min_delay_usec,
+                                                   &conn->ingress.receive_timestamps.max_per_ack,
+                                                   &conn->ingress.receive_timestamps.exponent)) != 0)
             goto Exit;
     }
     properties->additional_extensions = conn->crypto.transport_params.ext;
@@ -7094,11 +7092,14 @@ static int path_can_send_pmtud_probe(quicly_conn_t *conn, size_t path_index)
     quicly_path_space_t *ps = conn->path_spaces[path_index];
     if (ps == NULL || ps->addrs[0] == NULL || ps->addrs[0]->abandoned || ps->addrs[0]->probe_only ||
         !path_can_send_packet(conn, path_index) || (ps->recovery->loss.pto_count >= 2 && path_has_healthy_alternative(conn, ps)) ||
-        ps->addrs[0]->path_challenge.send_at != INT64_MAX || ps->addrs[0]->path_response.send_ || ps->recovery->pmtud.probe_pn != UINT64_MAX)
+        ps->addrs[0]->path_challenge.send_at != INT64_MAX || ps->addrs[0]->path_response.send_ ||
+        ps->recovery->pmtud.probe_pn != UINT64_MAX)
         return 0;
 
-    uint16_t upper = ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? pmtud_max_allowed(conn) : ps->recovery->pmtud.upper_bound;
-    uint16_t lower = ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? ps->recovery->pmtud.current_mtu : ps->recovery->pmtud.lower_bound;
+    uint16_t upper =
+        ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? pmtud_max_allowed(conn) : ps->recovery->pmtud.upper_bound;
+    uint16_t lower = ps->recovery->pmtud.state == QUICLY_PMTUD_STATE_SEARCH_COMPLETE ? ps->recovery->pmtud.current_mtu
+                                                                                     : ps->recovery->pmtud.lower_bound;
     if (upper < lower || upper - lower < 10)
         return 0;
 
@@ -7163,8 +7164,7 @@ Restart:
                 continue;
             }
             /* recovery bookkeeping and in-progress validation expiry remain due even without probe credit */
-            if ((is_mp || has_elig) && a == 0 &&
-                ps->recovery->loss.alarm_at < at)
+            if ((is_mp || has_elig) && a == 0 && ps->recovery->loss.alarm_at < at)
                 at = ps->recovery->loss.alarm_at;
             if (path->path_challenge.num_sent != 0 && path->path_challenge.send_at < at)
                 at = path->path_challenge.send_at;
@@ -7191,8 +7191,7 @@ Restart:
                 send_immediately = 1;
 
             int stream_ready = path_can_send_streams(conn, i, preferred_rank, &scheduler_ready, &can_send_data);
-            stats_has_sendable_data[p] =
-                stream_ready && conn->super.remote.address_validation.validated && !ps->abandon_deferred;
+            stats_has_sendable_data[p] = stream_ready && conn->super.remote.address_validation.validated && !ps->abandon_deferred;
             if (!send_immediately && (non_stream_work == SEND_WORK_PACED || stream_ready)) {
                 int64_t pacer_at = path_ordinary_send_at(conn, path);
                 if (pacer_at < at)
@@ -7971,8 +7970,8 @@ static quicly_error_t send_ack(quicly_conn_t *conn, struct st_quicly_pn_space_t 
 
 Emit: /* emit an ACK frame */
     if (use_receive_timestamps) {
-        ack_capacity = use_path_ack ? QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY
-                                    : QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY;
+        ack_capacity =
+            use_path_ack ? QUICLY_PATH_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY : QUICLY_ACK_RECEIVE_TIMESTAMPS_FRAME_CAPACITY;
     } else {
         ack_capacity = use_path_ack ? QUICLY_PATH_ACK_FRAME_CAPACITY : QUICLY_ACK_FRAME_CAPACITY;
     }
@@ -7986,10 +7985,10 @@ Emit: /* emit an ACK frame */
                 conn->super.remote.transport_params.max_receive_timestamps_per_ack,
                 conn->super.remote.transport_params.receive_timestamps_exponent);
         } else {
-            dst = quicly_encode_ack_receive_timestamps_frame(
-                dst, s->dst_end, &space->ack_queue, space->ecn_counts, ack_delay, ts_linear, num_ts,
-                conn->super.remote.transport_params.max_receive_timestamps_per_ack,
-                conn->super.remote.transport_params.receive_timestamps_exponent);
+            dst = quicly_encode_ack_receive_timestamps_frame(dst, s->dst_end, &space->ack_queue, space->ecn_counts, ack_delay,
+                                                             ts_linear, num_ts,
+                                                             conn->super.remote.transport_params.max_receive_timestamps_per_ack,
+                                                             conn->super.remote.transport_params.receive_timestamps_exponent);
         }
     } else if (use_path_ack) {
         dst = quicly_encode_path_ack_frame(dst, s->dst_end, path_id, &space->ack_queue, space->ecn_counts, ack_delay);
@@ -8576,7 +8575,8 @@ static void handle_lost_packet(quicly_conn_t *conn, quicly_path_space_t *ps, con
     assert(lost_packet->cc_bytes_in_flight != 0);
 
     int is_pmtud_probe = lost_packet->is_pmtud_probe;
-    if (is_pmtud_probe && ps != NULL && ps->recovery->pmtud.probe_pn != UINT64_MAX && lost_packet->packet_number == ps->recovery->pmtud.probe_pn) {
+    if (is_pmtud_probe && ps != NULL && ps->recovery->pmtud.probe_pn != UINT64_MAX &&
+        lost_packet->packet_number == ps->recovery->pmtud.probe_pn) {
         ps->recovery->pmtud.lost_probes++;
         ps->recovery->pmtud.probe_pn = UINT64_MAX;
         if (ps->recovery->pmtud.lost_probes >= 3) {
@@ -8618,7 +8618,8 @@ static void handle_lost_packet(quicly_conn_t *conn, quicly_path_space_t *ps, con
     });
     if (!is_pmtud_probe)
         notify_congestion_to_cc(conn, ps, lost_packet->cc_bytes_in_flight, lost_packet->packet_number, next_pn);
-    QUICLY_PROBE(QUICTRACE_CC_LOST, conn, conn->stash.now, &ps->recovery->loss.rtt, ps->recovery->cc.cwnd, ps->recovery->loss.sentmap.bytes_in_flight);
+    QUICLY_PROBE(QUICTRACE_CC_LOST, conn, conn->stash.now, &ps->recovery->loss.rtt, ps->recovery->cc.cwnd,
+                 ps->recovery->loss.sentmap.bytes_in_flight);
 }
 
 static void on_loss_detected(quicly_loss_t *loss, const quicly_sent_packet_t *lost_packet, int is_time_threshold)
@@ -9711,23 +9712,24 @@ static quicly_error_t send_pmtud_probe(quicly_conn_t *conn, quicly_send_context_
     if (ps->recovery->pmtud.upper_bound - ps->recovery->pmtud.lower_bound < 10) {
         /* stop searching */
         ps->recovery->pmtud.state = QUICLY_PMTUD_STATE_SEARCH_COMPLETE;
-        ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000; /* search again in 600s */
+        ps->recovery->pmtud.next_search_at = conn->stash.now + 600 * 1000; /* Search again in 600s */
         return 0;
     }
 
-    /* a probe consumes congestion and pacing windows; defer without leaving an expired timer armed if there is not enough room */
+    /* A probe consumes congestion and pacing windows. Defer without leaving an expired timer armed if there is not enough room for
+     * the complete probe. An ACK or another input event can cause an earlier retry. */
     if (s->send_window < next_probe_size) {
         ps->recovery->pmtud.next_search_at = conn->stash.now + 1000;
         return 0;
     }
 
-    /* temporarily override max_udp_payload_size and allocate a probe packet */
+    /* We have a probe size! Let's temporarily override max_udp_payload_size and allocate a packet */
     uint16_t orig_max = ps->recovery->max_udp_payload_size;
     ps->recovery->max_udp_payload_size = next_probe_size;
 
     quicly_error_t ret;
 
-    /* allocate the probe packet */
+    /* Allocate the probe packet */
     if ((ret = do_allocate_frame(conn, s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0) {
         ps->recovery->max_udp_payload_size = orig_max;
         if (ret == QUICLY_ERROR_SENDBUF_FULL) {
@@ -9737,28 +9739,28 @@ static quicly_error_t send_pmtud_probe(quicly_conn_t *conn, quicly_send_context_
         return ret;
     }
 
-    /* add PING frame */
+    /* Add PING frame */
     *s->dst++ = QUICLY_FRAME_TYPE_PING;
     ++conn->super.stats.num_frames_sent.ping;
     s->target.ack_eliciting = 1;
     s->target.full_size = 1;
 
-    /* remember next PN to be assigned to this probe */
+    /* Remember next PN to be assigned to this probe */
     uint64_t probe_pn = ps->recovery->packet_number;
     assert(quicly_sentmap_is_open(&ps->recovery->loss.sentmap));
     ps->recovery->loss.sentmap._pending_packet->data.packet.is_pmtud_probe = 1;
 
-    /* commit the probe packet */
+    /* Commit the probe packet! */
     if ((ret = commit_send_packet(conn, s, 0)) != 0) {
         ps->recovery->max_udp_payload_size = orig_max;
         return ret;
     }
 
-    /* record probe info */
+    /* Record probe info */
     ps->recovery->pmtud.probe_pn = probe_pn;
     ps->recovery->pmtud.probe_size = next_probe_size;
 
-    /* restore max_udp_payload_size to the current verified MTU */
+    /* Restore max_udp_payload_size to the current verified MTU! */
     ps->recovery->max_udp_payload_size = orig_max;
 
     return 0;
@@ -9794,7 +9796,8 @@ static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_s
             ps->recovery->last_recovery_at = conn->stash.now_double;
 
         if (*restrict_sending) {
-            if (get_egress_context(conn)->enable_pmtud && ps->recovery->loss.pto_count >= 2 && ps->recovery->pmtud.current_mtu > 1200 &&
+            if (get_egress_context(conn)->enable_pmtud && ps->recovery->loss.pto_count >= 2 &&
+                ps->recovery->pmtud.current_mtu > 1200 &&
                 has_plpmtu_sized_inflight_packets(&ps->recovery->loss, ps->recovery->pmtud.current_mtu))
                 reset_pmtud_search(conn, ps, 1200, conn->stash.now + 5000);
             /* PTO: when handshake is in progress, send from the very first unacknowledged byte so as to maximize the chance of
@@ -10334,15 +10337,6 @@ Exit:
     return ret;
 }
 
-int quicly_set_max_udp_payload_size(quicly_conn_t *conn, uint16_t max_size)
-{
-    if (conn == NULL || (max_size != 0 && max_size < QUICLY_MIN_CLIENT_INITIAL_SIZE))
-        return -1;
-    conn->egress.max_udp_payload_size = max_size;
-    clamp_path_max_udp_payload_sizes(conn, 1);
-    return 0;
-}
-
 static struct st_quicly_conn_path_t *get_active_path(quicly_conn_t *conn, size_t path_index, int require_validated)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
@@ -10383,6 +10377,15 @@ void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, pt
     if (enqueued != 0 && !path->probe_only && path_is_validated(path) &&
         path->path_space->recovery->loss.sentmap.bytes_in_flight >= path->path_space->recovery->cc.cwnd)
         update_path_datagram_ratemeter(conn, path->path_space, path_index, &pref_rank);
+}
+
+int quicly_set_max_udp_payload_size(quicly_conn_t *conn, uint16_t max_size)
+{
+    if (conn == NULL || (max_size != 0 && max_size < QUICLY_MIN_CLIENT_INITIAL_SIZE))
+        return -1;
+    conn->egress.max_udp_payload_size = max_size;
+    clamp_path_max_udp_payload_sizes(conn, 1);
+    return 0;
 }
 
 void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, size_t num_datagrams)
@@ -11732,8 +11735,8 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
 
     if (is_receive_timestamps) {
         for (size_t i = 0; i < frame->num_receive_timestamps; ++i) {
-            QUICLY_PROBE(ACK_RECEIVE_TIMESTAMP_RECEIVED, conn, conn->stash.now, path_id,
-                         frame->receive_timestamps[i].packet_number, frame->receive_timestamps[i].timestamp);
+            QUICLY_PROBE(ACK_RECEIVE_TIMESTAMP_RECEIVED, conn, conn->stash.now, path_id, frame->receive_timestamps[i].packet_number,
+                         frame->receive_timestamps[i].timestamp);
             QUICLY_LOG_CONN(ack_receive_timestamp_received, conn, {
                 PTLS_LOG_ELEMENT_NUMBER(path_id, path_id);
                 PTLS_LOG_ELEMENT_NUMBER(pn, frame->receive_timestamps[i].packet_number);
@@ -12132,8 +12135,6 @@ static quicly_error_t handle_max_data_frame(quicly_conn_t *conn, struct st_quicl
 static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t version)
 {
     const quicly_salt_t *salt;
-    quicly_path_space_t *ps = conn->path_spaces[0];
-    quicly_path_recovery_t *recovery = ps->recovery;
     ptls_t *new_tls = NULL;
     struct st_quicly_handshake_space_t *new_initial = NULL;
     ptls_buffer_t new_tp_buf, tlsbuf;
@@ -12142,6 +12143,8 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
     quicly_transport_parameters_t local_transport_params;
     uint64_t max_receive_timestamps = 0, min_ack_delay_usec = UINT64_MAX;
     uint8_t receive_timestamps_exponent = 0;
+    quicly_path_space_t *ps = conn->path_spaces[0];
+    quicly_path_recovery_t *recovery = ps->recovery;
     size_t epoch_offsets[5] = {0};
     quicly_error_t ret;
 
@@ -12165,8 +12168,8 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
         goto Exit;
     *ptls_get_data_ptr(new_tls) = conn;
 
-    if ((ret = encode_client_transport_params(conn, version, &new_tp_buf, new_ext, &local_transport_params,
-                                              &max_receive_timestamps, &receive_timestamps_exponent, &min_ack_delay_usec)) != 0)
+    if ((ret = encode_client_transport_params(conn, version, &new_tp_buf, new_ext, &local_transport_params, &max_receive_timestamps,
+                                              &receive_timestamps_exponent, &min_ack_delay_usec)) != 0)
         goto Exit;
 
     new_hs_props = conn->crypto.initial_handshake_properties;
@@ -12185,10 +12188,10 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
         ret = PTLS_ERROR_NO_MEMORY;
         goto Exit;
     }
-    if ((ret = setup_initial_encryption(
-             get_aes128gcmsha256(conn->super.ctx), &new_initial->cipher.ingress, &new_initial->cipher.egress,
-             ptls_iovec_init(ps->remote_cid_set.cids[0].cid.cid, ps->remote_cid_set.cids[0].cid.len), 1,
-             ptls_iovec_init(salt->initial, sizeof(salt->initial)), conn)) != 0)
+    if ((ret = setup_initial_encryption(get_aes128gcmsha256(conn->super.ctx), &new_initial->cipher.ingress,
+                                        &new_initial->cipher.egress,
+                                        ptls_iovec_init(ps->remote_cid_set.cids[0].cid.cid, ps->remote_cid_set.cids[0].cid.len), 1,
+                                        ptls_iovec_init(salt->initial, sizeof(salt->initial)), conn)) != 0)
         goto Exit;
 
     /* discard old TLS, packet spaces, and 0-RTT state before installing the replacement first flight */
@@ -12241,8 +12244,7 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
         recovery->max_udp_payload_size = max_udp_payload_size_allowed_by_peer(conn);
 
     quicly_loss_dispose(&recovery->loss);
-    quicly_loss_init(&recovery->loss, &get_egress_context(conn)->loss,
-                     get_egress_context(conn)->loss.default_initial_rtt,
+    quicly_loss_init(&recovery->loss, &get_egress_context(conn)->loss, get_egress_context(conn)->loss.default_initial_rtt,
                      &conn->super.remote.transport_params.max_ack_delay, &conn->super.remote.transport_params.ack_delay_exponent);
     if (recovery->cc.type->cc_dispose != NULL)
         recovery->cc.type->cc_dispose(&recovery->cc);
@@ -12266,6 +12268,7 @@ static quicly_error_t restart_client_handshake(quicly_conn_t *conn, uint32_t ver
     conn->ingress.receive_timestamps.max_per_ack = max_receive_timestamps;
     conn->ingress.receive_timestamps.exponent = receive_timestamps_exponent;
     conn->ingress.ack_frequency.min_delay_usec = min_ack_delay_usec;
+
     conn->initial = new_initial;
     new_initial = NULL;
     ptls_free(conn->crypto.tls);
@@ -12496,6 +12499,7 @@ static int may_select_handshake_address(quicly_conn_t *conn, quicly_decoded_pack
         !QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]) || packet->version != conn->super.version ||
         packet->cid.dest.encrypted.len == 0)
         return 0;
+    /* tolerate a greased fixed bit (RFC 9287) when classifying long-header types */
     unsigned type = (packet->octets.base[0] | QUICLY_QUIC_BIT) & QUICLY_PACKET_TYPE_BITMASK;
     if (type != QUICLY_PACKET_TYPE_INITIAL && type != QUICLY_PACKET_TYPE_HANDSHAKE)
         return 0;
@@ -12671,9 +12675,8 @@ static quicly_error_t handle_path_ack_receive_timestamps_frame(quicly_conn_t *co
     if (conn->ingress.receive_timestamps.max_per_ack == 0)
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
     if ((ret = quicly_decode_path_ack_receive_timestamps_frame(
-             &state->src, state->end, &path_id, &frame,
-             state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN, conn->ingress.receive_timestamps.max_per_ack,
-             conn->ingress.receive_timestamps.exponent)) != 0)
+             &state->src, state->end, &path_id, &frame, state->frame_type == QUICLY_FRAME_TYPE_PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
+             conn->ingress.receive_timestamps.max_per_ack, conn->ingress.receive_timestamps.exponent)) != 0)
         return ret;
 
     return process_ack_frame_core(conn, state, path_id, &frame);
@@ -13488,8 +13491,8 @@ quicly_error_t quicly_accept(quicly_conn_t **conn, quicly_context_t *ctx, struct
                               &is_ack_only, &is_probe_only)) != 0)
         goto Exit;
     double received_at = (*conn)->stash.now_double - (packet->receive_delay > 0 ? packet->receive_delay : 0);
-    if ((ret = record_receipt(&(*conn)->initial->super, pn, packet->ecn, 0, received_at,
-                              &(*conn)->initial->super.send_ack_at, &(*conn)->super.stats.num_packets.received_out_of_order)) != 0)
+    if ((ret = record_receipt(&(*conn)->initial->super, pn, packet->ecn, 0, received_at, &(*conn)->initial->super.send_ack_at,
+                              &(*conn)->super.stats.num_packets.received_out_of_order)) != 0)
         goto Exit;
 
 Exit:
@@ -13552,8 +13555,7 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
 
     /* drop packets with invalid server tuple (note: when running as a server, `dest_addr` may not be available depending on the
      * socket option being used */
-    if (!select_handshake_address &&
-        (!quicly_is_multipath(conn) || QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]))) {
+    if (!select_handshake_address && (!quicly_is_multipath(conn) || QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]))) {
         if (quicly_is_client(conn)) {
             if (compare_socket_address(src_addr, &get_path(conn, 0)->address.remote.sa) != 0) {
                 ret = QUICLY_ERROR_PACKET_IGNORED;
@@ -13579,9 +13581,8 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
     int has_valid_cid_path_id = 1;
     int is_mp = quicly_is_multipath(conn);
     int use_cid_path_id = is_mp && !QUICLY_PACKET_IS_LONG_HEADER(packet->octets.base[0]);
-    if (select_handshake_address ||
-        (!is_mp && conn->path_spaces[0] != NULL && conn->path_spaces[0]->addrs[0] != NULL &&
-         path_matches_address(conn->path_spaces[0]->addrs[0], src_addr, dest_addr))) {
+    if (select_handshake_address || (!is_mp && conn->path_spaces[0] != NULL && conn->path_spaces[0]->addrs[0] != NULL &&
+                                     path_matches_address(conn->path_spaces[0]->addrs[0], src_addr, dest_addr))) {
         path_index = 0;
     } else {
         if (use_cid_path_id)
